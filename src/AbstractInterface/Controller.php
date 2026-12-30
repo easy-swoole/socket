@@ -120,7 +120,6 @@ abstract class Controller
         $this->response = $response;
         $this->server = $server;
         $actionName = $request->getAction();
-        $actionThrowable = null;
         try{
             if($this->onRequest($actionName) !== false){
                 if (self::isAction($actionName)) {
@@ -129,25 +128,10 @@ abstract class Controller
                     $this->actionNotFound($actionName);
                 }
             }
+            $this->afterAction($actionName);
         }catch (\Throwable $throwable){
             //若没有重构onException，直接抛出给上层
-            try {
-                $this->onException($throwable);
-            } catch (\Throwable $handledThrowable) {
-                $actionThrowable = $handledThrowable;
-            }
-        }finally{
-            try{
-                $this->afterAction($actionName);
-            }catch (\Throwable $throwable){
-                if ($actionThrowable === null) {
-                    $this->onException($throwable);
-                }
-            }
-        }
-
-        if ($actionThrowable !== null) {
-            throw $actionThrowable;
+            $this->onException($throwable);
         }
     }
 
