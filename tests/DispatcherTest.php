@@ -171,27 +171,30 @@ final class RecordingServer extends \Swoole\WebSocket\Server
     public array $closed = [];
     public array $disconnected = [];
 
-    public function __construct()
-    {
+    public function __construct(
+        private readonly bool $sendResult = true,
+        private readonly bool $exists = true,
+        private readonly bool $closeResult = true
+    ) {
     }
 
     public function exist(int $fd): bool
     {
-        return true;
+        return $this->exists;
     }
 
     public function send(string|int $fd, string $sendData, int $serverSocket = -1): bool
     {
         $this->sent[] = [$fd, $sendData, $serverSocket];
 
-        return true;
+        return $this->sendResult;
     }
 
     public function sendto(string $ip, int $port, string $sendData, int $serverSocket = -1): bool
     {
         $this->sentTo[] = [$ip, $port, $sendData, $serverSocket];
 
-        return true;
+        return $this->sendResult;
     }
 
     public function push(
@@ -202,14 +205,14 @@ final class RecordingServer extends \Swoole\WebSocket\Server
     ): bool {
         $this->pushed[] = [$fd, $data, $opcode, $flags];
 
-        return true;
+        return $this->sendResult;
     }
 
     public function close(int $fd, bool $reset = false): bool
     {
         $this->closed[] = [$fd, $reset];
 
-        return true;
+        return $this->closeResult;
     }
 
     public function disconnect(
@@ -219,7 +222,7 @@ final class RecordingServer extends \Swoole\WebSocket\Server
     ): bool {
         $this->disconnected[] = [$fd, $code, $reason];
 
-        return true;
+        return $this->closeResult;
     }
 }
 
@@ -495,6 +498,118 @@ final class DispatcherTest extends TestCase
         ], $server->sentTo);
         self::assertSame([], $server->closed);
         self::assertSame([], $server->disconnected);
+    }
+
+    public function testEncodeFailureHonorsHandlerCloseWithoutResending(): void
+    {
+        $caller = new Caller();
+        $caller->setControllerClass(DispatcherTestController::class);
+        $caller->setAction('handle');
+        $config = new Config(SocketType::TCP, new DispatcherTestParser($caller, true));
+        $errors = [];
+        $config->setOnExceptionHandler(static function ($server, $e, $raw, $client, Response $response) use (&$errors) {
+            $errors[] = $e->getMessage();
+            $response->setStatus(ResponseStatus::CLOSE);
+        });
+        $server = new RecordingServer();
+        (new Dispatcher($config))->dispatchTcp($server, 'request', 25, 5);
+        self::assertSame(['encode failed'], $errors);
+        self::assertSame([[25, false]], $server->closed);
+        self::assertSame([], $server->sent);
+    }
+
+    public function testFailedSendsAreReportedOnceAndPreserveClose(): void
+    {
+        $server = new RecordingServer(false);
+        $errors = [];
+        foreach (SocketType::cases() as $type) {
+            $parser = new CloseResponseParser(['status' => ResponseStatus::RESPONSE_AND_CLOSE]);
+            $config = new Config($type, $parser);
+            $config->setOnExceptionHandler(static function ($server, $e) use (&$errors, $type) {
+                $errors[$type->value] = $e->getMessage();
+            });
+            $dispatcher = new Dispatcher($config);
+            if ($type === SocketType::TCP) {
+                $dispatcher->dispatchTcp($server, 'request', 25, 5);
+            } elseif ($type === SocketType::WEB_SOCKET) {
+                $frame = new Frame();
+                $frame->fd = 26;
+                $frame->data = 'request';
+                $dispatcher->dispatchWebSocket($server, $frame);
+            } else {
+                $dispatcher->dispatchUdp($server, 'request', 9, '127.0.0.1', 9501);
+            }
+            self::assertSame(1, $parser->encodeCalls);
+        }
+        self::assertSame('Swoole server send failed', $errors['TCP']);
+        self::assertSame('Swoole server sendto failed', $errors['UDP']);
+        self::assertSame('Swoole server push failed', $errors['WEB_SOCKET']);
+        self::assertCount(1, $server->sent);
+        self::assertCount(1, $server->sentTo);
+        self::assertCount(1, $server->pushed);
+        self::assertSame([[25, false]], $server->closed);
+        self::assertSame([[26, SWOOLE_WEBSOCKET_CLOSE_NORMAL, '']], $server->disconnected);
+    }
+
+    public function testMissingConnectionSkipsAutomaticSend(): void
+    {
+        $server = new RecordingServer(exists: false);
+        $this->transportDispatcher(SocketType::TCP, new ResponseParser('reply'))
+            ->dispatchTcp($server, 'request', 25, 5);
+        self::assertSame([], $server->sent);
+    }
+
+    public function testCloseFailuresAreReportedOnceWithoutAnotherCloseAttempt(): void
+    {
+        $server = new RecordingServer(closeResult: false);
+        $errors = [];
+        foreach ([SocketType::TCP, SocketType::WEB_SOCKET] as $type) {
+            $parser = new CloseResponseParser(['status' => ResponseStatus::CLOSE]);
+            $config = new Config($type, $parser);
+            $config->setOnExceptionHandler(static function ($server, $e) use (&$errors): void {
+                $errors[] = $e->getMessage();
+            });
+            $dispatcher = new Dispatcher($config);
+            if ($type === SocketType::TCP) {
+                $dispatcher->dispatchTcp($server, 'request', 25, 5);
+            } else {
+                $frame = new Frame();
+                $frame->fd = 26;
+                $frame->data = 'request';
+                $dispatcher->dispatchWebSocket($server, $frame);
+            }
+            self::assertSame(0, $parser->encodeCalls);
+        }
+        self::assertSame(['Swoole server close failed', 'Swoole server disconnect failed'], $errors);
+        self::assertCount(1, $server->closed);
+        self::assertCount(1, $server->disconnected);
+    }
+
+    public function testUnhandledCloseFailureIsThrownOnce(): void
+    {
+        $server = new RecordingServer(closeResult: false);
+        $parser = new CloseResponseParser(['status' => ResponseStatus::CLOSE]);
+        try {
+            $this->transportDispatcher(SocketType::TCP, $parser)->dispatchTcp($server, 'request', 25, 5);
+            self::fail('close failure was ignored');
+        } catch (RuntimeException $e) {
+            self::assertSame('Swoole server close failed', $e->getMessage());
+            self::assertCount(1, $server->closed);
+        }
+    }
+
+    public function testUnhandledSendFailureClosesExactlyOnceAndThrows(): void
+    {
+        $server = new RecordingServer(sendResult: false, closeResult: false);
+        $parser = new CloseResponseParser(['status' => ResponseStatus::RESPONSE_AND_CLOSE]);
+        try {
+            $this->transportDispatcher(SocketType::TCP, $parser)->dispatchTcp($server, 'request', 25, 5);
+            self::fail('send failure was ignored');
+        } catch (RuntimeException $e) {
+            self::assertSame('Swoole server send failed', $e->getMessage());
+            self::assertCount(1, $server->sent);
+            self::assertSame([[25, false]], $server->closed);
+        }
     }
 
     private function dispatcher(Caller $caller, bool $failEncode, array &$handled): Dispatcher

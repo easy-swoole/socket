@@ -1,55 +1,37 @@
 <?php
 
-
 namespace EasySwoole\Socket\Tools;
-use Swoole\Coroutine\Client as SwooleClient;
+
+use Swoole\Coroutine\Socket;
 
 class Client
 {
-    private SwooleClient $client;
-    private int $maxPackageLength;
+    private readonly Socket $socket;
 
     public function __construct(
         string $unixSock,
         ?int $port = null,
-        float $timeout = 3,
-        int $maxPackageLength = Protocol::MAX_PACKAGE_LENGTH
-    )
-    {
+        private readonly float $timeout = 3.0,
+        private readonly int $maxPackageLength = Protocol::MAX_PACKAGE_LENGTH
+    ) {
         if ($maxPackageLength <= 0) {
             throw new \InvalidArgumentException('maximum package length must be greater than zero');
         }
 
-        $this->maxPackageLength = $maxPackageLength;
-        if($port === null){
-            $port = 0;
-        }
-        if($port > 0){
-            $this->client = new SwooleClient(SWOOLE_SOCK_TCP);
-        }else{
-            $this->client = new SwooleClient(SWOOLE_UNIX_STREAM);
-        }
-
-        $this->client->set([
-            'open_length_check' => true,
-            'package_length_type' => 'N',
-            'package_length_offset' => 0,
-            'package_body_offset' => 4,
-            'package_max_length' => $this->maxPackageLength,
-        ]);
-
-        if (!$this->client->connect($unixSock, $port, $timeout)) {
+        $port ??= 0;
+        $this->socket = new Socket($port === 0 ? AF_UNIX : AF_INET, SOCK_STREAM);
+        if (!$this->socket->connect($unixSock, $port, $timeout)) {
             throw new \RuntimeException(sprintf(
                 'connection failed: [%d] %s',
-                $this->client->errCode,
-                $this->client->errMsg
-            ));
+                $this->socket->errCode,
+                $this->socket->errMsg
+            ), $this->socket->errCode);
         }
     }
 
-    public function client(): SwooleClient
+    public function client(): Socket
     {
-        return $this->client;
+        return $this->socket;
     }
 
     public function getMaxPackageLength(): int
@@ -57,16 +39,24 @@ class Client
         return $this->maxPackageLength;
     }
 
-    public function close(): void
+    public function isConnected(): bool
     {
-        if(isset($this->client) && $this->client->isConnected()){
-            $this->client->close();
-        }
+        return !$this->socket->isClosed();
     }
 
-    public function __destruct()
+    public function getErrCode(): int
     {
-        $this->close();
+        return $this->socket->errCode;
+    }
+
+    public function getErrMsg(): string
+    {
+        return $this->socket->errMsg;
+    }
+
+    public function close(): void
+    {
+        $this->socket->close();
     }
 
     public function send(string $rawData, bool $safeSend = false, float $timeout = 3.0): int|false
@@ -75,45 +65,31 @@ class Client
             throw new \InvalidArgumentException('safe send timeout must be greater than zero');
         }
 
-        if(!$this->client->isConnected()){
-            return false;
-        }
-
-        $packet = Protocol::pack($rawData);
-        if (!$safeSend) {
-            return $this->client->send($packet);
-        }
-
-        $packetLength = strlen($packet);
-        $sentLength = 0;
-        $deadline = hrtime(true) / 1_000_000_000 + $timeout;
-        while ($sentLength < $packetLength) {
-            $remainingTimeout = $deadline - hrtime(true) / 1_000_000_000;
-            if ($remainingTimeout <= 0) {
-                return false;
-            }
-
-            $sent = $this->client->send(substr($packet, $sentLength), $remainingTimeout);
-            if ($sent === false || $sent === 0) {
-                return false;
-            }
-            $sentLength += $sent;
-        }
-
-        return $sentLength;
+        return Protocol::socketWriter($this->socket, $rawData, $safeSend ? $timeout : $this->timeout);
     }
 
-    public function recv(float $timeout = 0.1): ?string
+    public function recv(float $timeout = 0): ?string
     {
-        if($this->client->isConnected()){
-            $ret = $this->client->recv($timeout);
-            if(!empty($ret)){
-                return Protocol::unpack($ret);
-            }else{
-                return null;
-            }
-        }else{
+        try {
+            $body = Protocol::socketReader(
+                $this->socket,
+                $timeout === 0.0 ? $this->timeout : $timeout,
+                $this->maxPackageLength
+            );
+        } catch (\LengthException $e) {
+            $this->socket->errCode = SWOOLE_ERROR_PACKAGE_LENGTH_TOO_LARGE;
+            $this->socket->errMsg = $e->getMessage();
+            return null;
+        } catch (\UnexpectedValueException $e) {
+            $this->socket->errCode = $this->socket->errCode ?: SWOOLE_ERROR_PACKAGE_MALFORMED_DATA;
+            $this->socket->errMsg = $e->getMessage();
             return null;
         }
+
+        // A late response must not be read as the next request's reply.
+        if ($body === null && !$this->socket->isClosed()) {
+            $this->socket->close();
+        }
+        return $body;
     }
 }

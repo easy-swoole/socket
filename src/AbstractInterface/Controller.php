@@ -23,29 +23,41 @@ abstract class Controller
     private Caller $caller;
     private Server $server;
 
-    private array $allowMethods = [];
+    private const MAGIC_METHODS = [
+        '__construct', '__destruct', '__call', '__callstatic', '__get', '__set',
+        '__isset', '__unset', '__sleep', '__wakeup', '__serialize', '__unserialize',
+        '__tostring', '__invoke', '__set_state', '__clone', '__debuginfo',
+    ];
 
     public function __construct()
     {
-        //支持在子类控制器中以private，protected来修饰某个方法不可见
-        $list = [];
-        $ref = new \ReflectionClass(static::class);
-        $public = $ref->getMethods(\ReflectionMethod::IS_PUBLIC);
-        foreach ($public as $item){
-            if(!$item->isStatic()){
-                array_push($list,$item->getName());
+        // 保留已有子类对 parent::__construct() 的调用。
+    }
+
+    private static function isAction(?string $actionName): bool
+    {
+        if ($actionName === null) {
+            return false;
+        }
+
+        /** @var array<class-string, array<string, true>> $actions */
+        static $actions = [];
+        $class = static::class;
+        if (!isset($actions[$class])) {
+            $actions[$class] = [];
+            $reflection = new \ReflectionClass($class);
+            foreach ($reflection->getMethods(\ReflectionMethod::IS_PUBLIC) as $method) {
+                $name = $method->getName();
+                // 按基类方法名排除内部方法，包括被子类改为 public 的生命周期方法。
+                if ($method->isStatic() || method_exists(self::class, $name)
+                    || in_array(strtolower($name), self::MAGIC_METHODS, true)) {
+                    continue;
+                }
+                $actions[$class][$name] = true;
             }
         }
-        $this->allowMethods = array_diff($list,
-            [
-                '__hook','__destruct',
-                '__clone','__construct','__call',
-                '__callStatic','__get','__set',
-                '__isset','__unset','__sleep',
-                '__wakeup','__toString','__invoke',
-                '__set_state','__clone','__debugInfo'
-            ]
-        );
+
+        return isset($actions[$class][$actionName]);
     }
 
     protected function actionNotFound(?string $actionName): void
@@ -111,7 +123,7 @@ abstract class Controller
         $actionThrowable = null;
         try{
             if($this->onRequest($actionName) !== false){
-                if(in_array($actionName,$this->allowMethods, true)){
+                if (self::isAction($actionName)) {
                     $this->$actionName();
                 }else{
                     $this->actionNotFound($actionName);

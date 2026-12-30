@@ -56,58 +56,47 @@ class Dispatcher
 
     private function dispatchClient(Server $server, string $data, Tcp|Udp $client): void
     {
-        $caller = null;
         $response = new Response();
-        try{
-            $caller = $this->config->getParser()->decode($data,$client);
-        }catch (\Throwable $throwable){
-            //注意，在解包出现异常的时候，则调用异常处理，默认是断开连接，服务端抛出异常
-            $this->hookException($server,$throwable,$data,$client,$response);
-            goto response;
-        }
-        //如果成功返回一个调用者，那么执行调用逻辑
-        if($caller instanceof Caller){
-            $caller->setClient($client);
-            //解包正确
-            $controllerClass = $caller->getControllerClass();
-            try{
-                if (!is_string($controllerClass)
-                    || !is_a($controllerClass, Controller::class, true)) {
+        try {
+            $caller = $this->config->getParser()->decode($data, $client);
+            if ($caller instanceof Caller) {
+                $caller->setClient($client);
+                $controllerClass = $caller->getControllerClass();
+                if (!is_string($controllerClass) || !is_a($controllerClass, Controller::class, true)) {
                     throw new InvalidController('invalid controller class: '.var_export($controllerClass, true));
                 }
                 $controller = new $controllerClass();
-            }catch (\Throwable $throwable){
-                $this->hookException($server,$throwable,$data,$client,$response);
-                goto response;
+                $controller->__hook($server, $caller, $response);
             }
-            try{
-                $controller->__hook( $server,$caller, $response);
-            }catch (\Throwable $throwable){
-                $this->hookException($server,$throwable,$data,$client,$response);
+        } catch (\Throwable $throwable) {
+            $this->hookException($server, $throwable, $data, $client, $response);
+        }
+
+        $status = $response->getStatus();
+        $close = $status === ResponseStatus::CLOSE || $status === ResponseStatus::RESPONSE_AND_CLOSE;
+        if ($status === ResponseStatus::OK || $status === ResponseStatus::RESPONSE_AND_CLOSE) {
+            try {
+                $this->response($server, $client, $response);
+            } catch (\Throwable $throwable) {
+                // Honor close requests without attempting a second encode or send.
+                $this->hookException($server, $throwable, $data, $client, $response);
+                $close = $close || $response->getStatus() === ResponseStatus::CLOSE
+                    || $response->getStatus() === ResponseStatus::RESPONSE_AND_CLOSE;
             }
         }
-        response :{
+
+        if ($close) {
             try {
-                switch ($response->getStatus()){
-                    case ResponseStatus::OK:{
-                        $this->response($server,$client,$response);
-                        break;
-                    }
-                    case ResponseStatus::WITHOUT_RESPONSE:{
-                        break;
-                    }
-                    case ResponseStatus::RESPONSE_AND_CLOSE:{
-                        $this->response($server,$client,$response);
-                        $this->close($server, $client, $response);
-                        break;
-                    }
-                    case ResponseStatus::CLOSE:{
-                        $this->close($server, $client, $response);
-                        break;
-                    }
+                if (!$this->close($server, $client, $response)) {
+                    $operation = $client instanceof WebSocket ? 'disconnect' : 'close';
+                    throw new \RuntimeException("Swoole server {$operation} failed", swoole_last_error());
                 }
             } catch (\Throwable $throwable) {
-                $this->hookException($server,$throwable,$data,$client,$response);
+                $handler = $this->config->getOnExceptionHandler();
+                if ($handler === null) {
+                    throw $throwable;
+                }
+                $handler($server, $throwable, $data, $client, $response);
             }
         }
     }
@@ -127,36 +116,46 @@ class Dispatcher
 
     private function response(Server $server, Tcp|Udp $client, Response $response): void
     {
-        $data = $this->config->getParser()->encode($response,$client);
-        if($data === null){
+        $data = $this->config->getParser()->encode($response, $client);
+        if ($data === null) {
             return;
         }
-        if($client instanceof WebSocket){
-            $webSocketServer = $this->webSocketServer($server);
-            if($webSocketServer->exist($client->getFd())){
-                $webSocketServer->push($client->getFd(), $data, $response->getOpCode(), $response->getFlags());
-            }
-        }else if($client instanceof Tcp){
-            if($server->exist($client->getFd())){
-                $server->send($client->getFd(),$data);
-            }
-        }else if($client instanceof Udp){
-            $server->sendto($client->getAddress(),$client->getPort(),$data,$client->getServerSocket());
+
+        if ($client instanceof Tcp && !$server->exist($client->getFd())) {
+            return;
+        }
+
+        if ($client instanceof WebSocket) {
+            $operation = 'push';
+            $sent = $this->webSocketServer($server)->push(
+                $client->getFd(), $data, $response->getOpCode(), $response->getFlags()
+            );
+        } elseif ($client instanceof Tcp) {
+            $operation = 'send';
+            $sent = $server->send($client->getFd(), $data);
+        } else {
+            $operation = 'sendto';
+            $sent = $server->sendto($client->getAddress(), $client->getPort(), $data, $client->getServerSocket());
+        }
+
+        if (!$sent) {
+            throw new \RuntimeException("Swoole server {$operation} failed", swoole_last_error());
         }
     }
 
-    private function close(Server $server, Tcp|Udp $client, Response $response): void
+    private function close(Server $server, Tcp|Udp $client, Response $response): bool
     {
-
-        // because websocket client extends tcp client, so first if websocket client.
-        if ($client instanceof WebSocket) {
-            $webSocketServer = $this->webSocketServer($server);
-            if ($webSocketServer->exist($client->getFd())) {
-                $webSocketServer->disconnect($client->getFd(), $response->getCode(), $response->getReason());
-            }
-        } else if($client instanceof Tcp && $server->exist($client->getFd())){
-            $server->close($client->getFd(), $response->isReset());
+        if ($client instanceof Udp || !$server->exist($client->getFd())) {
+            return true;
         }
+
+        if ($client instanceof WebSocket) {
+            return $this->webSocketServer($server)->disconnect(
+                $client->getFd(), $response->getCode(), $response->getReason()
+            );
+        }
+
+        return $server->close($client->getFd(), $response->isReset());
     }
 
     private function webSocketServer(Server $server): WebSocketServer
@@ -177,11 +176,13 @@ class Dispatcher
     ): void
     {
         $exceptionHandler = $this->config->getOnExceptionHandler();
-        if($exceptionHandler !== null){
-            $exceptionHandler($server,$throwable,$raw,$client,$response);
-        }else{
-            $this->close($server, $client, $response);
-            throw $throwable;
+        if ($exceptionHandler !== null) {
+            $exceptionHandler($server, $throwable, $raw, $client, $response);
+            return;
         }
+
+        // A failed cleanup must not replace the original request or send error.
+        $this->close($server, $client, $response);
+        throw $throwable;
     }
 }

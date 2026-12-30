@@ -21,7 +21,7 @@ composer require easyswoole/socket
 1. Dispatcher 根据强类型入口创建 TCP、UDP 或 WebSocket 客户端信息对象。
 2. Parser 的 `decode()` 把原始数据转换为 `Caller`。
 3. Dispatcher 实例化 `Caller` 指定的 Controller。
-4. Controller 校验 action 白名单并执行 action。
+4. Controller 检查 action 是否可调用并执行。
 5. Parser 的 `encode()` 把 `Response` 转换为字符串。
 6. Dispatcher 根据 `ResponseStatus` 决定是否发送和关闭连接。
 
@@ -64,11 +64,15 @@ final class JsonParser implements ParserInterface
 
 `decode()` 返回 `null` 时不会执行控制器。`encode()` 返回 `null` 时，本次响应不会发送数据。
 
+同一 Dispatcher 会复用 Config 中的 Parser 实例。为避免并发请求之间互相覆盖，请把单次请求的数据保存在局部变量、`Caller` 或 `Response` 中。
+
 WebSocket 客户端类继承自 `Tcp`，因此接口统一使用 `Tcp|Udp`。需要读取 WebSocket 帧信息时可使用 `instanceof WebSocket` 判断。
 
 ## Controller
 
-Controller 会自动把业务控制器的 `public` 方法识别为可访问 action。需要禁止外部调用的方法应声明为 `protected` 或 `private`；`Controller` 基类方法和魔术方法不会作为 action：
+Controller 按黑名单规则识别 action。静态方法、`protected` 和 `private` 方法、PHP 魔术方法以及 `Controller` 基类定义的内部方法均不可作为 action。即使子类将 `onRequest()` 等内部方法改为 `public`，也只会在对应的生命周期阶段调用。
+
+其余 `public` 实例方法均可作为 action，包括从业务父类继承的方法和 Trait 提供的方法。分发时按方法声明的大小写匹配名称，不检查参数个数。框架仍然无参调用 action，业务参数可从 `$this->caller()->getArgs()` 读取。若方法声明了必填参数，PHP 抛出的 `ArgumentCountError` 会进入 `onException()`，不会触发 `actionNotFound()`。
 
 ```php
 <?php
@@ -145,6 +149,8 @@ final class EchoController extends Controller
 }
 ```
 
+`responseImmediately()` 发送原始字节，不经过 Parser。使用下面的 TCP 长度协议时，应传入已经封包的字节串，例如 `$this->responseImmediately(Protocol::pack($body))`。需要统一编码时，可设置 `Response` 交给 Dispatcher 自动发送。
+
 `responseImmediately()` 直接返回 Swoole `send()`、`sendto()` 或 `push()` 的布尔结果。它不会检查连接是否存在；连接状态、失败处理和重试策略由控制器负责。
 
 ## Config
@@ -184,6 +190,10 @@ $config->setOnExceptionHandler(
 ```
 
 传入 `null` 可移除异常处理器。
+
+自动响应使用 Swoole Server 的 TCP `send()`、UDP `sendto()` 或 WebSocket `push()`。底层返回 `false` 时，Dispatcher 将 `RuntimeException` 交给上述异常处理流程。若发送前发现连接已经不存在，则跳过发送。编码或发送失败后不会再次编码或重发，原响应或异常处理器指定的 `CLOSE`、`RESPONSE_AND_CLOSE` 仍会触发关闭。
+
+正常关闭时，`close()` 或 `disconnect()` 返回 `false` 会触发一次异常处理，不再重试。未配置异常处理器时向调用方抛出异常。若因请求或发送异常而清理连接，关闭返回 `false` 时仍抛出原始异常。
 
 ## Response 状态
 
@@ -264,7 +274,7 @@ $server->set([
     'package_length_type' => 'N',
     'package_length_offset' => 0,
     'package_body_offset' => 4,
-    'package_max_length' => 4 * 1024 * 1024,
+    'package_max_length' => 4 * 1024 * 1024 + 4, // 4 MiB 包体加上长度头
 ]);
 ```
 
@@ -344,21 +354,29 @@ Coroutine\run(function (): void {
     );
 
     if ($sentBytes === false) {
-        throw new RuntimeException('send failed');
+        throw new RuntimeException('send failed: '.$client->getErrMsg(), $client->getErrCode());
     }
 
     // recv() 会等待完整数据包并自动移除 4 字节长度头。
     $rawResponse = $client->recv(timeout: 3.0);
-    if ($rawResponse !== null) {
-        $response = json_decode($rawResponse, true, flags: JSON_THROW_ON_ERROR);
-        var_dump($response);
+    if ($rawResponse === null) {
+        throw new RuntimeException('receive failed: '.$client->getErrMsg(), $client->getErrCode());
     }
+    $response = json_decode($rawResponse, true, flags: JSON_THROW_ON_ERROR);
+    var_dump($response);
 
     $client->close();
 });
 ```
 
-客户端发送时也必须使用相同的封包规则。`Tools\Client::send()` 已自动调用 `Protocol::pack()`；其他客户端需要自行封包。`safeSend` 默认为 `false`，此时只调用一次底层 `send()`；设置为 `true` 时会循环发送，直到完整数据包写入、发送失败或超过整体超时时间。安全发送默认超时为 3 秒，可通过 `timeout` 参数调整；该参数在 `safeSend=false` 时不生效。大包或需要确保完整写入的场景建议启用安全发送。若安全发送在部分数据已经写入后失败或超时，不应直接重发整个业务请求，应先按业务协议确认服务端是否已经收到数据，避免重复处理。若业务使用结束符或其他自定义协议，应改用对应的 Swoole 配置和 Parser 实现，不要同时启用不匹配的拆包规则。
+客户端与服务端须采用相同的封包规则。`Tools\Client::send()` 和 `Protocol::socketWriter()` 会添加 4 字节长度头，使用协程 Socket 的 `sendAll()` 写入并检查字节数。请直接传入包体，避免重复封包。
+
+- 成功返回包含长度头的完整字节数。写入失败或仅写入部分数据时，返回 `false` 并关闭连接，下一次请求需要重新建立连接。
+- 为兼容原有调用，`safeSend` 默认为 `false`，此时沿用连接的写超时。传入 `safeSend: true` 时，本次发送使用 `timeout` 参数，默认 3 秒。两种模式都会检查是否完整写入。
+- 写入成功只说明本地写入完成。业务上要确认对端已处理请求，需使用请求标识和应用层应答。超时后直接重发可能导致重复处理。
+- `Client::recv()` 成功时返回包体，空包返回空字符串。接收失败时返回 `null` 并关闭连接，即使超时时还没收到包头也一样。请用 `=== null` 判断失败，下一次请求需新建客户端。可在失败后立即读取 `$client->getErrCode()` 和 `$client->getErrMsg()`。
+- `recv()` 和 `recv(0)` 都使用构造时配置的超时，默认 3 秒。正数指定本次接收的秒数，`recv(-1)` 无限等待。
+- 若业务使用结束符或其他自定义协议，请选择相应的 Swoole 配置和 Parser 实现。
 
 ## UDP 服务
 
@@ -444,13 +462,21 @@ $payload = Protocol::socketReader(
 );
 ```
 
-方法会拒绝短协议头、长度不匹配和超过上限的数据。
+`maxPackageLength` 限制接收的包体字节数，Swoole 的 `package_max_length` 还要计入 4 字节长度头。
+
+`socketReader()` 的包头和包体共用一个超时时间，传入 `-1` 表示无限等待。空闲超时返回 `null` 并保留连接。读完包头后收不到预期的非空包体会返回 `null` 并关闭连接。收到不完整的包头、部分包体或超限长度时会关闭连接并抛出异常。
 
 ## 协程客户端
 
-`Tools\Client` 同时支持 Unix Socket 和 TCP，并自动使用上述长度协议。
+`Tools\Client` 同时支持 Unix Socket 和 TCP，并自动使用上述长度协议。协议只标记消息长度，没有请求 ID。请求响应模式下，同一连接应先收到上一次的完整响应，再发下一次请求。超时关闭连接可以避免把迟到的响应交给下一个请求。需要空闲超时后继续轮询的推送场景可直接使用 `Protocol::socketReader()`。
 
-Unix Socket：
+### 客户端接口变更
+
+- `$client->client()` 现在直接返回 `Swoole\Coroutine\Socket`。原先的 `$client->client()->exportSocket()` 改用 `$client->client()`。通过底层 Socket 读写时需自行处理消息边界。
+- `$client->isConnected()` 表示本地 Socket 尚未关闭，不探测对端。使用 `$client->close()` 主动关闭。关闭后不会自动重连或重发。
+- 无参数 `recv()` 以前等待 0.1 秒。需要维持原超时时间时请显式调用 `recv(0.1)`。
+
+### Unix Socket
 
 ```php
 use EasySwoole\Socket\Tools\Client;
@@ -458,13 +484,18 @@ use Swoole\Coroutine;
 
 Coroutine\run(function (): void {
     $client = new Client('/tmp/example.sock');
-    $client->send('request');
+    if ($client->send('request') === false) {
+        throw new RuntimeException('send failed: '.$client->getErrMsg(), $client->getErrCode());
+    }
     $response = $client->recv();
+    if ($response === null) {
+        throw new RuntimeException('receive failed: '.$client->getErrMsg(), $client->getErrCode());
+    }
     $client->close();
 });
 ```
 
-TCP：
+### TCP
 
 ```php
 use EasySwoole\Socket\Tools\Client;
@@ -489,4 +520,4 @@ composer install
 composer test
 ```
 
-测试覆盖 TCP、UDP、WebSocket 客户端信息、请求分发、响应发送、关闭路径、异常处理、协议边界和协程客户端连接失败。
+测试覆盖 TCP、UDP、WebSocket 请求分发与异常处理，以及本机 TCP 和 Unix Socket 的完整读写、短写、超时断开和包体长度边界。

@@ -16,7 +16,7 @@ use PHPUnit\Framework\TestCase;
 use Swoole\Server;
 use Swoole\WebSocket\Frame;
 
-final class PublicActionController extends Controller
+class PublicActionController extends Controller
 {
     public ?string $calledAction = null;
 
@@ -30,6 +30,33 @@ final class PublicActionController extends Controller
         $this->calledAction = 'helper';
     }
 
+    public static function staticHelper(): void
+    {
+    }
+
+    private function privateHelper(): void
+    {
+    }
+
+    public function onRequest(?string $actionName = null): bool
+    {
+        return true;
+    }
+
+    public function __serialize(): array
+    {
+        return [];
+    }
+
+    public function __unserialize(array $data): void
+    {
+    }
+
+    public function requiresArgument(string $value): void
+    {
+        $this->calledAction = $value;
+    }
+
     protected function protectedHelper(): void
     {
         $this->calledAction = 'protected-helper';
@@ -38,6 +65,24 @@ final class PublicActionController extends Controller
     protected function actionNotFound(?string $actionName): void
     {
         $this->calledAction = 'not-found';
+    }
+}
+
+trait BusinessActions
+{
+    public function fromTrait(): void
+    {
+        $this->calledAction = 'trait';
+    }
+}
+
+final class ChildActionController extends PublicActionController
+{
+    use BusinessActions;
+
+    public function __construct()
+    {
+        // Business controllers may omit parent::__construct().
     }
 }
 
@@ -183,18 +228,32 @@ final class ControllerTest extends TestCase
         self::assertSame('helper', $controller->calledAction);
     }
 
-    public function testRejectsControllerMethodAsAction(): void
+    public function testRejectsNonPublicStaticInternalAndMagicMethods(): void
     {
-        $controller = $this->dispatchAction('__hook');
-
-        self::assertSame('not-found', $controller->calledAction);
+        foreach ([
+            'privateHelper', 'protectedHelper', 'staticHelper', '__hook',
+            'onRequest', '__serialize', '__unserialize', '__construct',
+        ] as $action) {
+            self::assertSame('not-found', $this->dispatchAction($action)->calledAction, $action);
+        }
     }
 
-    public function testRejectsProtectedMethodAsAction(): void
+    public function testRequiredParametersDoNotExcludeAnAction(): void
     {
-        $controller = $this->dispatchAction('protectedHelper');
+        $this->expectException(ArgumentCountError::class);
+        $this->expectExceptionMessage('PublicActionController::requiresArgument()');
 
-        self::assertSame('not-found', $controller->calledAction);
+        $this->dispatchAction('requiresArgument');
+    }
+
+    public function testInheritedAndTraitActionsWorkWithoutParentConstructor(): void
+    {
+        $controller = new ChildActionController();
+        $this->invokeController($controller, 'allowed');
+        self::assertSame('allowed', $controller->calledAction);
+        $this->invokeController($controller, 'fromTrait');
+        self::assertSame('trait', $controller->calledAction);
+        self::assertSame('not-found', $this->dispatchAction('fromTrait')->calledAction);
     }
 
     public function testControllerReadsTcpConnectionInformation(): void
