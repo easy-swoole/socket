@@ -13,8 +13,7 @@
     ],
     "require": {
         "php": ">=8.1.0",
-        "ext-swoole": "*",
-        "easyswoole/spl": "^2.0"
+        "ext-swoole": "*"
     },
     "autoload": {
         "psr-4": {

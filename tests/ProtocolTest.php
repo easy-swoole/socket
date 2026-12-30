@@ -130,31 +130,6 @@ final class ProtocolTest extends TestCase
         new Client('/tmp/socket-test.sock', null, 3.0, 0);
     }
 
-    public function testSafeSendIsOptionalAndDisabledByDefault(): void
-    {
-        $parameters = (new ReflectionMethod(Client::class, 'send'))->getParameters();
-        $safeSend = $parameters[1];
-        $timeout = $parameters[2];
-
-        self::assertSame('safeSend', $safeSend->getName());
-        self::assertSame('bool', (string) $safeSend->getType());
-        self::assertTrue($safeSend->isDefaultValueAvailable());
-        self::assertFalse($safeSend->getDefaultValue());
-        self::assertSame('timeout', $timeout->getName());
-        self::assertSame('float', (string) $timeout->getType());
-        self::assertSame(3.0, $timeout->getDefaultValue());
-    }
-
-    public function testSafeSendRejectsInvalidTimeout(): void
-    {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('safe send timeout must be greater than zero');
-
-        $this->withPeer(static function (Client $client): void {
-            $client->send('payload', true, 0);
-        });
-    }
-
     public function testClientThrowsWhenConnectionFails(): void
     {
         \Swoole\Coroutine\run(function (): void {
@@ -174,7 +149,7 @@ final class ProtocolTest extends TestCase
         $this->withPeer(function (Client $client, Socket $peer): void {
             $body = str_repeat("a\0", 32);
             self::assertSame(68, $client->send($body));
-            self::assertSame(4, $client->send('', safeSend: true));
+            self::assertSame(4, $client->send('', timeout: 1.0));
             self::assertSame($body, Protocol::socketReader($peer, 1, 64));
             self::assertSame('', Protocol::socketReader($peer, 1, 64));
             self::assertSame(68, Protocol::socketWriter($peer, $body));
@@ -211,16 +186,16 @@ final class ProtocolTest extends TestCase
         }, unix: true);
     }
 
-    public function testShortWriteClosesClientInBothTimeoutModes(): void
+    public function testShortWriteClosesClientWithDefaultAndExplicitTimeouts(): void
     {
-        foreach ([false, true] as $safeSend) {
-            $this->withPeer(function (Client $client, Socket $peer) use ($safeSend): void {
+        foreach ([0.0, 0.02] as $timeout) {
+            $this->withPeer(function (Client $client, Socket $peer) use ($timeout): void {
                 $socket = $client->client();
                 self::assertTrue($socket->setOption(SOL_SOCKET, SO_SNDBUF, 8192));
                 self::assertTrue($peer->setOption(SOL_SOCKET, SO_RCVBUF, 8192));
                 // The peer waits until the write times out before reading.
                 $body = str_repeat('a', 2 * 1024 * 1024);
-                self::assertFalse($client->send($body, safeSend: $safeSend, timeout: 0.02));
+                self::assertFalse($client->send($body, $timeout));
                 self::assertTrue($socket->isClosed());
                 self::assertFalse($client->isConnected());
                 self::assertNotSame(0, $client->getErrCode());

@@ -10,10 +10,9 @@ namespace EasySwoole\Socket\Bean;
 
 
 use EasySwoole\Socket\Enum\ResponseStatus;
-use EasySwoole\Spl\SplBean;
 use InvalidArgumentException;
 
-class Response extends SplBean
+class Response
 {
     private const WEBSOCKET_OP_CODES = [
         WEBSOCKET_OPCODE_CONTINUATION,

@@ -148,22 +148,38 @@ final class ImmediateResponseController extends Controller
 
 final class FailingLifecycleController extends Controller
 {
-    public function __construct(private readonly bool $failAction, private readonly bool $failAfterAction)
+    public array $events = [];
+    public ?Throwable $actionError = null;
+    public ?Throwable $afterError = null;
+    public bool $intercept = false;
+
+    protected function onRequest(?string $actionName): bool
     {
-        parent::__construct();
+        $this->events[] = 'request';
+        return !$this->intercept;
     }
 
     public function handle(): void
     {
-        if ($this->failAction) {
-            throw new RuntimeException('action failed');
+        $this->events[] = 'action';
+        if ($this->actionError !== null) {
+            throw $this->actionError;
         }
     }
 
     protected function afterAction(?string $actionName): void
     {
-        if ($this->failAfterAction) {
-            throw new RuntimeException('after action failed');
+        $this->events[] = 'after:'.$actionName;
+        if ($this->afterError !== null) {
+            throw $this->afterError;
+        }
+    }
+
+    protected function onException(Throwable $error): void
+    {
+        $this->events[] = $error;
+        if (!$error instanceof DomainException) {
+            parent::onException($error);
         }
     }
 }
@@ -231,7 +247,7 @@ final class ControllerTest extends TestCase
     public function testRejectsNonPublicStaticInternalAndMagicMethods(): void
     {
         foreach ([
-            'privateHelper', 'protectedHelper', 'staticHelper', '__hook',
+            'privateHelper', 'protectedHelper', 'staticHelper', '__hook', '__setContext', '__executeAction',
             'onRequest', '__serialize', '__unserialize', '__construct',
         ] as $action) {
             self::assertSame('not-found', $this->dispatchAction($action)->calledAction, $action);
@@ -334,19 +350,51 @@ final class ControllerTest extends TestCase
         self::assertSame(0, $server->existCalls);
     }
 
-    public function testAfterActionDoesNotOverrideActionException(): void
+    public function testAfterActionRunsOnInterception(): void
     {
-        $controller = new FailingLifecycleController(true, true);
-
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('action failed');
+        $controller = new FailingLifecycleController();
+        $controller->intercept = true;
 
         $this->invokeController($controller, 'handle');
+
+        self::assertSame(['request', 'after:handle'], $controller->events);
+    }
+
+    public function testControllerHandlesActionAndAfterActionErrorsInOrder(): void
+    {
+        $controller = new FailingLifecycleController();
+        $controller->actionError = new DomainException('action failed');
+        $controller->afterError = new DomainException('after action failed');
+
+        $this->invokeController($controller, 'handle');
+
+        self::assertSame([
+            'request', 'action', $controller->actionError, 'after:handle', $controller->afterError,
+        ], $controller->events);
+    }
+
+    public function testRethrownAfterActionErrorChainsPendingActionError(): void
+    {
+        $controller = new FailingLifecycleController();
+        $controller->actionError = new RuntimeException('action failed');
+        $controller->afterError = new Error('after action failed');
+
+        try {
+            $this->invokeController($controller, 'handle');
+            self::fail('Expected afterAction error');
+        } catch (Error $error) {
+            self::assertSame($controller->afterError, $error);
+            self::assertSame($controller->actionError, $error->getPrevious());
+        }
+        self::assertSame([
+            'request', 'action', $controller->actionError, 'after:handle', $controller->afterError,
+        ], $controller->events);
     }
 
     public function testAfterActionExceptionIsThrownWhenActionSucceeds(): void
     {
-        $controller = new FailingLifecycleController(false, true);
+        $controller = new FailingLifecycleController();
+        $controller->afterError = new RuntimeException('after action failed');
 
         $this->expectException(RuntimeException::class);
         $this->expectExceptionMessage('after action failed');
@@ -354,27 +402,21 @@ final class ControllerTest extends TestCase
         $this->invokeController($controller, 'handle');
     }
 
-    public function testControllerRejectsWebSocketClientWithPlainServer(): void
+    public function testContextInjectionDoesNotReadClient(): void
     {
-        $frame = new Frame();
-        $frame->fd = 1;
         $caller = new Caller();
-        $caller->setClient(new WebSocket($frame));
-        $caller->setAction('handle');
+        $caller->setAction('allowed');
+        $controller = new PublicActionController();
+        $controller->__setContext(testServer(), $caller, new Response());
+        $controller->__hook();
 
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('webSocket client requires a WebSocket server');
-
-        (new PublicActionController())->__hook(testServer(), $caller, new Response());
+        self::assertSame('allowed', $controller->calledAction);
     }
 
     private function dispatchAction(string $action): PublicActionController
     {
-        $caller = new Caller();
-        $caller->setClient(new Tcp(1, 0));
-        $caller->setAction($action);
         $controller = new PublicActionController();
-        $controller->__hook(testServer(), $caller, new Response());
+        $this->invokeController($controller, $action);
 
         return $controller;
     }
@@ -392,7 +434,8 @@ final class ControllerTest extends TestCase
         $caller->setClient($client);
         $caller->setAction('sendNow');
         $controller = new ImmediateResponseController();
-        $controller->__hook($server, $caller, new Response());
+        $controller->__setContext($server, $caller, new Response());
+        $controller->__hook();
 
         return $controller;
     }
@@ -402,6 +445,7 @@ final class ControllerTest extends TestCase
         $caller = new Caller();
         $caller->setClient(new Tcp(1, 0));
         $caller->setAction($action);
-        $controller->__hook(testServer(), $caller, new Response());
+        $controller->__setContext(testServer(), $caller, new Response());
+        $controller->__hook();
     }
 }

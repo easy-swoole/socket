@@ -15,12 +15,11 @@ use EasySwoole\Socket\Bean\Response;
 use EasySwoole\Socket\Client\Tcp;
 use EasySwoole\Socket\Client\Udp;
 use EasySwoole\Socket\Client\WebSocket;
-use EasySwoole\Socket\Enum\ResponseStatus;
-use EasySwoole\Socket\Enum\SocketType;
 use EasySwoole\Socket\Exception\InvalidController;
 use Swoole\Server;
 use Swoole\WebSocket\Frame;
 use Swoole\WebSocket\Server as WebSocketServer;
+use Throwable;
 
 class Dispatcher
 {
@@ -33,7 +32,6 @@ class Dispatcher
 
     public function dispatchTcp(Server $server, string $data, int $fd, int $reactorId): void
     {
-        $this->assertSocketType(SocketType::TCP);
         $this->dispatchClient($server, $data, new Tcp($fd, $reactorId));
     }
 
@@ -44,90 +42,87 @@ class Dispatcher
         string $address,
         int $port
     ): void {
-        $this->assertSocketType(SocketType::UDP);
         $this->dispatchClient($server, $data, new Udp($serverSocket, $address, $port));
     }
 
     public function dispatchWebSocket(WebSocketServer $server, Frame $frame): void
     {
-        $this->assertSocketType(SocketType::WEB_SOCKET);
         $this->dispatchClient($server, $frame->data, new WebSocket($frame));
     }
 
     private function dispatchClient(Server $server, string $data, Tcp|Udp $client): void
     {
+        $caller = null;
         $response = new Response();
+        $parser = $this->config->getParser();
+        $onException = $this->config->getOnException();
+        $close = true;
+
         try {
-            $caller = $this->config->getParser()->decode($data, $client);
-            if ($caller instanceof Caller) {
-                $caller->setClient($client);
-                $controllerClass = $caller->getControllerClass();
-                if (!is_string($controllerClass) || !is_a($controllerClass, Controller::class, true)) {
-                    throw new InvalidController('invalid controller class: '.var_export($controllerClass, true));
-                }
-                $controller = new $controllerClass();
-                $controller->__hook($server, $caller, $response);
-            }
-        } catch (\Throwable $throwable) {
-            $this->hookException($server, $throwable, $data, $client, $response);
-        }
-
-        $status = $response->getStatus();
-        $close = $status === ResponseStatus::CLOSE || $status === ResponseStatus::RESPONSE_AND_CLOSE;
-        if ($status === ResponseStatus::OK || $status === ResponseStatus::RESPONSE_AND_CLOSE) {
+            // 请求阶段，异常回调可以修改即将发送的响应。
             try {
-                $this->response($server, $client, $response);
-            } catch (\Throwable $throwable) {
-                // Honor close requests without attempting a second encode or send.
-                $this->hookException($server, $throwable, $data, $client, $response);
-                $close = $close || $response->getStatus() === ResponseStatus::CLOSE
-                    || $response->getStatus() === ResponseStatus::RESPONSE_AND_CLOSE;
-            }
-        }
+                $caller = $parser->decode($data, $client);
+                if ($caller !== null) {
+                    $caller->setClient($client);
+                    $controller = $this->createController($caller);
+                    $controller->__setContext($server, $caller, $response);
+                    $controller->__hook();
+                }
+            } catch (Throwable $exception) {
+                if ($onException === null) {
+                    throw $exception;
+                }
 
-        if ($close) {
+                $response->setMessage(null);
+                $onException($exception, $caller, $response, $server, $client, $data);
+                $onException = null;
+            }
+
+            // 响应阶段只执行一次，编码或发送失败后不再回包。
+            $status = $response->getStatus();
             try {
-                if (!$this->close($server, $client, $response)) {
-                    $operation = $client instanceof WebSocket ? 'disconnect' : 'close';
-                    throw new \RuntimeException("Swoole server {$operation} failed", swoole_last_error());
+                if ($status->shouldSend()) {
+                    $payload = $parser->encode($response, $client);
+                    if ($payload !== null) {
+                        $this->send($server, $client, $response, $payload);
+                    }
                 }
-            } catch (\Throwable $throwable) {
-                $handler = $this->config->getOnExceptionHandler();
-                if ($handler === null) {
-                    throw $throwable;
+            } catch (Throwable $exception) {
+                if ($onException === null) {
+                    throw $exception;
                 }
-                $handler($server, $throwable, $data, $client, $response);
+
+                $onException($exception, $caller, $response, $server, $client, $data);
+            }
+
+            $close = $status->shouldClose() || $response->getStatus()->shouldClose();
+        } finally {
+            if ($close) {
+                $this->close($server, $client, $response);
             }
         }
     }
 
-    private function assertSocketType(SocketType $expectedType): void
+    private function createController(Caller $caller): Controller
     {
-        $actualType = $this->config->getType();
-        if ($actualType !== $expectedType) {
-            throw new \LogicException(sprintf(
-                'dispatcher socket type must be %s, %s given',
-                $expectedType->value,
-                $actualType->value
-            ));
+        $class = $caller->getControllerClass();
+        if ($class === null || !is_a($class, Controller::class, true)) {
+            throw new InvalidController('invalid controller class: '.var_export($class, true));
         }
+
+        return new $class();
     }
 
-
-    private function response(Server $server, Tcp|Udp $client, Response $response): void
+    private function send(Server $server, Tcp|Udp $client, Response $response, string $data): void
     {
-        $data = $this->config->getParser()->encode($response, $client);
-        if ($data === null) {
-            return;
-        }
-
         if ($client instanceof Tcp && !$server->exist($client->getFd())) {
             return;
         }
 
         if ($client instanceof WebSocket) {
             $operation = 'push';
-            $sent = $this->webSocketServer($server)->push(
+            /** @var WebSocketServer $server */
+            $sent = $server->push(
                 $client->getFd(), $data, $response->getOpCode(), $response->getFlags()
             );
         } elseif ($client instanceof Tcp) {
@@ -143,46 +138,19 @@ class Dispatcher
         }
     }
 
-    private function close(Server $server, Tcp|Udp $client, Response $response): bool
+    private function close(Server $server, Tcp|Udp $client, Response $response): void
     {
         if ($client instanceof Udp || !$server->exist($client->getFd())) {
-            return true;
-        }
-
-        if ($client instanceof WebSocket) {
-            return $this->webSocketServer($server)->disconnect(
-                $client->getFd(), $response->getCode(), $response->getReason()
-            );
-        }
-
-        return $server->close($client->getFd(), $response->isReset());
-    }
-
-    private function webSocketServer(Server $server): WebSocketServer
-    {
-        if (!$server instanceof WebSocketServer) {
-            throw new \LogicException('webSocket client requires a WebSocket server');
-        }
-
-        return $server;
-    }
-
-    private function hookException(
-        Server $server,
-        \Throwable $throwable,
-        string $raw,
-        Tcp|Udp $client,
-        Response $response
-    ): void
-    {
-        $exceptionHandler = $this->config->getOnExceptionHandler();
-        if ($exceptionHandler !== null) {
-            $exceptionHandler($server, $throwable, $raw, $client, $response);
             return;
         }
 
-        // A failed cleanup must not replace the original request or send error.
-        $this->close($server, $client, $response);
-        throw $throwable;
+        if ($client instanceof WebSocket) {
+            /** @var WebSocketServer $server */
+            $server->disconnect(
+                $client->getFd(), $response->getCode(), $response->getReason()
+            );
+        } else {
+            $server->close($client->getFd(), $response->isReset());
+        }
     }
 }

@@ -12,7 +12,6 @@ namespace EasySwoole\Socket\AbstractInterface;
 use EasySwoole\Socket\Bean\Caller;
 use EasySwoole\Socket\Bean\Response;
 use EasySwoole\Socket\Client\Tcp;
-use EasySwoole\Socket\Client\Udp;
 use EasySwoole\Socket\Client\WebSocket;
 use Swoole\Server;
 use Swoole\WebSocket\Server as WebSocketServer;
@@ -28,11 +27,6 @@ abstract class Controller
         '__isset', '__unset', '__sleep', '__wakeup', '__serialize', '__unserialize',
         '__tostring', '__invoke', '__set_state', '__clone', '__debuginfo',
     ];
-
-    public function __construct()
-    {
-        // 保留已有子类对 parent::__construct() 的调用。
-    }
 
     private static function isAction(?string $actionName): bool
     {
@@ -91,9 +85,12 @@ abstract class Controller
     protected function responseImmediately(string $string): bool
     {
         $client = $this->caller->getClient();
-        if($client instanceof WebSocket){
-            return $this->webSocketServer()->push($client->getFd(), $string);
-        }else if($client instanceof Tcp){
+        if ($client instanceof WebSocket) {
+            /** @var WebSocketServer $server */
+            $server = $this->server;
+            return $server->push($client->getFd(), $string);
+        }
+        if ($client instanceof Tcp) {
             return $this->server->send($client->getFd(), $string);
         }
 
@@ -110,37 +107,39 @@ abstract class Controller
         return $this->caller;
     }
 
-    public function __hook(Server $server, Caller $request, Response $response): void
+    final public function __setContext(Server $server, Caller $request, Response $response): void
     {
-        if ($request->getClient() instanceof WebSocket && !$server instanceof WebSocketServer) {
-            throw new \InvalidArgumentException('webSocket client requires a WebSocket server');
-        }
-
         $this->caller = $request;
         $this->response = $response;
         $this->server = $server;
-        $actionName = $request->getAction();
-        try{
-            if($this->onRequest($actionName) !== false){
-                if (self::isAction($actionName)) {
-                    $this->$actionName();
-                }else{
-                    $this->actionNotFound($actionName);
-                }
+    }
+
+    final public function __hook(): void
+    {
+        $action = $this->caller->getAction();
+        try {
+            $this->__executeAction($action);
+        } catch (\Throwable $error) {
+            $this->onException($error);
+        } finally {
+            try {
+                $this->afterAction($action);
+            } catch (\Throwable $error) {
+                $this->onException($error);
             }
-            $this->afterAction($actionName);
-        }catch (\Throwable $throwable){
-            //若没有重构onException，直接抛出给上层
-            $this->onException($throwable);
         }
     }
 
-    private function webSocketServer(): WebSocketServer
+    private function __executeAction(?string $action): void
     {
-        if (!$this->server instanceof WebSocketServer) {
-            throw new \LogicException('webSocket client requires a WebSocket server');
+        if (!$this->onRequest($action)) {
+            return;
         }
 
-        return $this->server;
+        if (self::isAction($action)) {
+            $this->$action();
+        } else {
+            $this->actionNotFound($action);
+        }
     }
 }

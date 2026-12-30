@@ -45,18 +45,17 @@ final class ConfigTest extends TestCase
     {
         $handler = [self::class, 'callbackHandler'];
         $config = new Config(SocketType::TCP, new ConfigTestParser());
-        $config->setOnExceptionHandler($handler);
+        self::assertSame($config, $config->setOnException($handler));
 
-        self::assertSame($handler, $config->getOnExceptionHandler());
-        self::assertTrue(is_callable($config->getOnExceptionHandler()));
+        self::assertSame($handler, $config->getOnException());
+        self::assertTrue(is_callable($config->getOnException()));
     }
 
-    public function testExceptionHandlerCanBeNull(): void
+    public function testExceptionHandlerDefaultsToNull(): void
     {
         $config = new Config(SocketType::TCP, new ConfigTestParser());
-        $config->setOnExceptionHandler(null);
 
-        self::assertNull($config->getOnExceptionHandler());
+        self::assertNull($config->getOnException());
     }
 
     public function testRejectsNonCallableExceptionHandler(): void
@@ -64,7 +63,7 @@ final class ConfigTest extends TestCase
         $this->expectException(TypeError::class);
 
         (new Config(SocketType::TCP, new ConfigTestParser()))
-            ->setOnExceptionHandler('function_that_does_not_exist');
+            ->setOnException('function_that_does_not_exist');
     }
 
     public static function callbackHandler(): void

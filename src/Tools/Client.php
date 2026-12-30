@@ -59,13 +59,9 @@ class Client
         $this->socket->close();
     }
 
-    public function send(string $rawData, bool $safeSend = false, float $timeout = 3.0): int|false
+    public function send(string $rawData, float $timeout = 0): int|false
     {
-        if ($safeSend && (!is_finite($timeout) || $timeout <= 0)) {
-            throw new \InvalidArgumentException('safe send timeout must be greater than zero');
-        }
-
-        return Protocol::socketWriter($this->socket, $rawData, $safeSend ? $timeout : $this->timeout);
+        return Protocol::socketWriter($this->socket, $rawData, $timeout === 0.0 ? $this->timeout : $timeout);
     }
 
     public function recv(float $timeout = 0): ?string

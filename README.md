@@ -16,14 +16,12 @@ composer require easyswoole/socket
 
 ## 核心流程
 
-一次请求依次经过：
+Dispatcher 为每次分发创建独立的 `Response`，按两个阶段执行。
 
-1. Dispatcher 根据强类型入口创建 TCP、UDP 或 WebSocket 客户端信息对象。
-2. Parser 的 `decode()` 把原始数据转换为 `Caller`。
-3. Dispatcher 实例化 `Caller` 指定的 Controller。
-4. Controller 检查 action 是否可调用并执行。
-5. Parser 的 `encode()` 把 `Response` 转换为字符串。
-6. Dispatcher 根据 `ResponseStatus` 决定是否发送和关闭连接。
+1. **请求阶段**　根据入口创建 TCP、UDP 或 WebSocket 客户端信息对象。Parser 的 `decode()` 返回 `Caller` 时，Dispatcher 创建控制器，注入上下文并执行 `__hook()`。返回 `null` 时跳过控制器，仍进入响应阶段。
+2. **响应阶段**　根据 `ResponseStatus` 决定是否调用 Parser 的 `encode()`。编码结果为 `null` 时跳过发送。每次分发最多自动编码一次、发送一次。
+
+Dispatcher 最后在 `finally` 中按需关闭连接。业务通过 `responseImmediately()` 直接发送的消息独立于自动响应。
 
 ## Parser
 
@@ -72,7 +70,7 @@ WebSocket 客户端类继承自 `Tcp`，因此接口统一使用 `Tcp|Udp`。需
 
 Controller 按黑名单规则识别 action。静态方法、`protected` 和 `private` 方法、PHP 魔术方法以及 `Controller` 基类定义的内部方法均不可作为 action。即使子类将 `onRequest()` 等内部方法改为 `public`，也只会在对应的生命周期阶段调用。
 
-其余 `public` 实例方法均可作为 action，包括从业务父类继承的方法和 Trait 提供的方法。分发时按方法声明的大小写匹配名称，不检查参数个数。框架仍然无参调用 action，业务参数可从 `$this->caller()->getArgs()` 读取。若方法声明了必填参数，PHP 抛出的 `ArgumentCountError` 会进入 `onException()`，不会触发 `actionNotFound()`。
+其余 `public` 实例方法均可作为 action，包括从业务父类继承的方法和 Trait 提供的方法。分发时按方法声明的大小写匹配名称，不检查参数个数。框架仍然无参调用 action，业务参数可从 `$this->caller()->getArgs()` 读取。若方法声明了必填参数，PHP 抛出的 `ArgumentCountError` 会先交给控制器的 `onException()`，不会触发 `actionNotFound()`。
 
 ```php
 <?php
@@ -99,12 +97,11 @@ final class EchoController extends Controller
 
     public function notify(): void
     {
+        $this->response()->setStatus(ResponseStatus::WITHOUT_RESPONSE);
         $sent = $this->responseImmediately('notification');
         if (!$sent) {
             // 由业务层决定记录、重试或忽略。
         }
-
-        $this->response()->setStatus(ResponseStatus::WITHOUT_RESPONSE);
     }
 
     protected function actionNotFound(?string $actionName): void
@@ -151,11 +148,11 @@ final class EchoController extends Controller
 
 `responseImmediately()` 发送原始字节，不经过 Parser。使用下面的 TCP 长度协议时，应传入已经封包的字节串，例如 `$this->responseImmediately(Protocol::pack($body))`。需要统一编码时，可设置 `Response` 交给 Dispatcher 自动发送。
 
-`responseImmediately()` 直接返回 Swoole `send()`、`sendto()` 或 `push()` 的布尔结果。它不会检查连接是否存在；连接状态、失败处理和重试策略由控制器负责。
+`responseImmediately()` 直接返回 Swoole `send()`、`sendto()` 或 `push()` 的布尔结果。它不检查连接是否存在，也不会改变响应状态。只需立即回包时，业务应设置 `WITHOUT_RESPONSE`，以免随后再自动响应。
 
 ## Config
 
-Config 创建时必须同时提供 Socket 类型和 Parser：
+构造 Config 时提供 Socket 类型和 Parser。实际传输方式由调用的分发入口决定，Dispatcher 不再重复校验 Config 的类型。
 
 ```php
 use EasySwoole\Socket\Config;
@@ -164,40 +161,60 @@ use EasySwoole\Socket\Enum\SocketType;
 $config = new Config(SocketType::TCP, new JsonParser());
 ```
 
-### 异常处理器
+### 控制器异常
 
-异常处理器必须是 `callable`。未配置时，Dispatcher 会关闭 TCP/WebSocket 连接并重新抛出异常；UDP 没有连接关闭操作。
+Dispatcher 先调用 `__setContext($server, $caller, $response)`，再调用无参的 `__hook()`。控制器在入口记录本次 action 名称。`onRequest()` 返回 `false` 时跳过 action 和 `actionNotFound()`。`afterAction()` 在 `finally` 中执行一次，即使请求被拦截或控制器抛出异常也会执行。
+
+请求处理和 `afterAction()` 抛出的异常分别交给控制器的 `onException(\Throwable $throwable): void`。该方法可以通过 `$this->response()` 写入业务响应，正常返回表示已处理当前异常。基类默认原样抛出。若两次异常都向外抛出，Dispatcher 收到的是后一次异常，前一次异常保留在异常链中。
+
+### 全局异常回调
+
+通过 `Config::setOnException(callable $callback)` 注册全局异常回调。该方法返回当前 Config。`getOnException()` 原样返回注册的 callable，未配置时返回 `null`。
 
 ```php
+use EasySwoole\Socket\Bean\Caller;
 use EasySwoole\Socket\Bean\Response;
 use EasySwoole\Socket\Client\Tcp;
 use EasySwoole\Socket\Client\Udp;
-use EasySwoole\Socket\Enum\ResponseStatus;
+use EasySwoole\Socket\Exception\InvalidController;
 use Swoole\Server;
 
-$config->setOnExceptionHandler(
-    function (
-        Server $server,
-        Throwable $throwable,
-        string $raw,
-        Tcp|Udp $client,
-        Response $response
-    ): void {
-        $response->setMessage(['error' => $throwable->getMessage()]);
-        $response->setStatus(ResponseStatus::RESPONSE_AND_CLOSE);
+$config->setOnException(static function (
+    Throwable $exception,
+    ?Caller $caller,
+    Response $response,
+    Server $server,
+    Tcp|Udp $client,
+    string $raw
+): void {
+    if ($exception instanceof InvalidController) {
+        $response->setMessage(['error' => 'invalid request']);
+        return;
     }
-);
+
+    throw $exception;
+});
 ```
 
-传入 `null` 可移除异常处理器。
+回调依次收到原始异常、已解析的请求、当前响应、Swoole Server、客户端信息和原始报文。解码失败时 `$caller` 为 `null`，仍可读取 `$client` 和 `$raw`。只需前三个参数时，业务函数可以省略末尾三个形参。
 
-自动响应使用 Swoole Server 的 TCP `send()`、UDP `sendto()` 或 WebSocket `push()`。底层返回 `false` 时，Dispatcher 将 `RuntimeException` 交给上述异常处理流程。若发送前发现连接已经不存在，则跳过发送。编码或发送失败后不会再次编码或重发，原响应或异常处理器指定的 `CLOSE`、`RESPONSE_AND_CLOSE` 仍会触发关闭。
+| 场景 | Dispatcher 行为 |
+| --- | --- |
+| 请求阶段抛出异常 | 调用全局回调前只清空 `message`，保留响应状态、帧参数和关闭参数。回调正常返回后进入响应阶段 |
+| 响应阶段编码或发送失败 | 若本次尚未调用全局回调，交给回调处理。回调可要求关闭连接，不能撤销已决定的关闭，也不会重新编码或发送 |
+| 请求阶段已调用全局回调，响应阶段再次失败 | 直接传播响应阶段的异常 |
+| 未配置回调 | 直接传播原始异常，不生成默认错误包 |
+| 回调自身抛出异常 | 直接传播该异常，不再回调或发送 |
 
-正常关闭时，`close()` 或 `disconnect()` 返回 `false` 会触发一次异常处理，不再重试。未配置异常处理器时向调用方抛出异常。若因请求或发送异常而清理连接，关闭返回 `false` 时仍抛出原始异常。
+每次分发最多调用一次全局回调。发送返回 `false` 视为发送失败。未处理的异常离开 Dispatcher 前会关闭 TCP 或 WebSocket 连接。关闭操作忽略返回值，不重试。UDP 没有连接关闭操作。
+
+若请求阶段的回调只记录日志且状态仍为 `OK`，Parser 将收到 `message` 为 `null` 的响应。业务可以设置 `WITHOUT_RESPONSE` 来跳过自动响应。错误码、公开消息和线上格式由业务协议决定。
+
+**接口迁移**　将 `setOnExceptionHandler()` 改为 `setOnException()`，并按上面的顺序调整回调参数。控制器基类已移除空构造函数，子类直接继承它时应移除 `parent::__construct()` 调用。
 
 ## Response 状态
 
-`ResponseStatus` 提供四种状态：
+`ResponseStatus` 提供四种传输行为。
 
 | 状态 | 编码并发送 | TCP/WebSocket 关闭 | UDP 行为 |
 | --- | --- | --- | --- |
@@ -349,7 +366,6 @@ Coroutine\run(function (): void {
             'action' => 'echo',
             'args' => ['message' => 'hello'],
         ], JSON_THROW_ON_ERROR),
-        safeSend: true,
         timeout: 3.0
     );
 
@@ -372,7 +388,7 @@ Coroutine\run(function (): void {
 客户端与服务端须采用相同的封包规则。`Tools\Client::send()` 和 `Protocol::socketWriter()` 会添加 4 字节长度头，使用协程 Socket 的 `sendAll()` 写入并检查字节数。请直接传入包体，避免重复封包。
 
 - 成功返回包含长度头的完整字节数。写入失败或仅写入部分数据时，返回 `false` 并关闭连接，下一次请求需要重新建立连接。
-- 为兼容原有调用，`safeSend` 默认为 `false`，此时沿用连接的写超时。传入 `safeSend: true` 时，本次发送使用 `timeout` 参数，默认 3 秒。两种模式都会检查是否完整写入。
+- `send(string $rawData, float $timeout = 0)` 的第二个参数为本次写超时秒数。省略或传 `0` 时沿用构造时配置的超时。旧调用请移除 `safeSend` 布尔参数，例如改用 `$client->send($body, timeout: 1.5)`。
 - 写入成功只说明本地写入完成。业务上要确认对端已处理请求，需使用请求标识和应用层应答。超时后直接重发可能导致重复处理。
 - `Client::recv()` 成功时返回包体，空包返回空字符串。接收失败时返回 `null` 并关闭连接，即使超时时还没收到包头也一样。请用 `=== null` 判断失败，下一次请求需新建客户端。可在失败后立即读取 `$client->getErrCode()` 和 `$client->getErrMsg()`。
 - `recv()` 和 `recv(0)` 都使用构造时配置的超时，默认 3 秒。正数指定本次接收的秒数，`recv(-1)` 无限等待。

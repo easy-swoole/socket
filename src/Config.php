@@ -10,14 +10,21 @@ namespace EasySwoole\Socket;
 
 
 use EasySwoole\Socket\AbstractInterface\ParserInterface;
+use EasySwoole\Socket\Bean\Caller;
+use EasySwoole\Socket\Bean\Response;
+use EasySwoole\Socket\Client\Tcp;
+use EasySwoole\Socket\Client\Udp;
 use EasySwoole\Socket\Enum\SocketType;
+use Swoole\Server;
+use Throwable;
 
 class Config
 {
     protected SocketType $type;
-    /** @var callable|null */
-    protected mixed $onExceptionHandler = null;
     protected ParserInterface $parser;
+
+    /** @var (callable(Throwable, ?Caller, Response, Server, Tcp|Udp, string): void)|null */
+    private mixed $onException = null;
 
     public function __construct(SocketType $type, ParserInterface $parser)
     {
@@ -35,14 +42,17 @@ class Config
         $this->type = $type;
     }
 
-    public function getOnExceptionHandler(): ?callable
+    /** @return (callable(Throwable, ?Caller, Response, Server, Tcp|Udp, string): void)|null */
+    public function getOnException(): ?callable
     {
-        return $this->onExceptionHandler;
+        return $this->onException;
     }
 
-    public function setOnExceptionHandler(?callable $onExceptionHandler): void
+    /** @param callable(Throwable, ?Caller, Response, Server, Tcp|Udp, string): void $callback */
+    public function setOnException(callable $callback): self
     {
-        $this->onExceptionHandler = $onExceptionHandler;
+        $this->onException = $callback;
+        return $this;
     }
 
     public function getParser(): ParserInterface
