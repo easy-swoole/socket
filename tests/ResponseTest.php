@@ -93,6 +93,12 @@ final class ResponseTest extends TestCase
         (new Response())->setOpCode(3);
     }
 
+    public function testWebSocketCloseCannotBeSentAsData(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        (new Response())->setOpCode(WEBSOCKET_OPCODE_CLOSE);
+    }
+
     public function testWebSocketFlagsCanBeEmptyForFragmentedFrame(): void
     {
         $response = new Response();

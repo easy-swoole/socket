@@ -10,61 +10,54 @@ use Swoole\WebSocket\Frame;
 
 final class ClientTest extends TestCase
 {
-    public function testTcpStoresAndUpdatesConnectionInformation(): void
+    public function testTcpConnectionCannotBeRedirected(): void
     {
         $client = new Tcp(10, 2);
+        self::assertSame(10, $client->fd);
+        self::assertSame(2, $client->reactorId);
 
-        self::assertSame(10, $client->getFd());
-        self::assertSame(2, $client->getReactorId());
-
-        $client->setFd(11);
-        $client->setReactorId(3);
-
-        self::assertSame(11, $client->getFd());
-        self::assertSame(3, $client->getReactorId());
+        $this->expectException(Error::class);
+        $client->fd = 11;
     }
 
-    public function testUdpStoresAndUpdatesPeerInformation(): void
+    public function testUdpPeerCannotBeRedirected(): void
     {
         $client = new Udp(7, '127.0.0.1', 9501);
+        self::assertSame(7, $client->serverSocket);
+        self::assertSame('127.0.0.1', $client->address);
+        self::assertSame(9501, $client->port);
 
-        self::assertSame(7, $client->getServerSocket());
-        self::assertSame('127.0.0.1', $client->getAddress());
-        self::assertSame(9501, $client->getPort());
-
-        $client->setServerSocket(8);
-        $client->setAddress('127.0.0.2');
-        $client->setPort(9502);
-
-        self::assertSame(8, $client->getServerSocket());
-        self::assertSame('127.0.0.2', $client->getAddress());
-        self::assertSame(9502, $client->getPort());
+        $this->expectException(Error::class);
+        $client->port = 9502;
     }
 
-    public function testWebSocketReadsFrameInformation(): void
+    public function testWebSocketKeepsSnapshotOfFrame(): void
     {
         $frame = new Frame();
         $frame->fd = 12;
         $frame->data = 'message';
         $frame->opcode = WEBSOCKET_OPCODE_BINARY;
-        $frame->finish = true;
+        $frame->flags = SWOOLE_WEBSOCKET_FLAG_FIN | SWOOLE_WEBSOCKET_FLAG_COMPRESS;
 
         $client = new WebSocket($frame);
+        $frame->fd = 13;
+        $frame->data = 'changed';
+        $frame->flags = 0;
 
-        self::assertSame(12, $client->getFd());
-        self::assertSame('message', $client->getData());
-        self::assertSame(WEBSOCKET_OPCODE_BINARY, $client->getOpCode());
-        self::assertTrue($client->getIsFinish());
+        self::assertSame(12, $client->fd);
+        self::assertNull($client->reactorId);
+        self::assertSame('message', $client->data);
+        self::assertSame(WEBSOCKET_OPCODE_BINARY, $client->opCode);
+        self::assertSame(SWOOLE_WEBSOCKET_FLAG_FIN | SWOOLE_WEBSOCKET_FLAG_COMPRESS, $client->flags);
+        self::assertTrue($client->isFinish());
+        self::assertFalse((new WebSocket($frame))->isFinish());
     }
 
-    public function testWebSocketWithoutFrameHasInitializedNullableProperties(): void
+    public function testWebSocketFlagsAreReadOnly(): void
     {
-        $client = new WebSocket();
+        $client = new WebSocket(new Frame());
 
-        self::assertNull($client->getFd());
-        self::assertNull($client->getReactorId());
-        self::assertNull($client->getData());
-        self::assertNull($client->getOpCode());
-        self::assertNull($client->getIsFinish());
+        $this->expectException(Error::class);
+        $client->flags = 0;
     }
 }

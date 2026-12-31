@@ -34,6 +34,28 @@ final class DispatcherTestController extends Controller
         $this->response()->setMessage('ok');
     }
 
+    public function nested(): void
+    {
+        $fd = $this->client()->fd;
+        if ($fd === 10) {
+            ($this->caller()->args['dispatchInner'])();
+        }
+        $this->responseImmediately('direct-'.$fd);
+        $this->response()->setMessage('auto-'.$fd);
+        $this->response()->setStatus(ResponseStatus::RESPONSE_AND_CLOSE);
+    }
+
+    public function webSocketFrame(): void
+    {
+        $args = $this->caller()->args;
+        $this->response()->setOpCode($args['opCode']);
+        $this->response()->setFlags($args['flags']);
+        if ($args['immediate']) {
+            $this->response()->setStatus(ResponseStatus::WITHOUT_RESPONSE);
+            $this->responseImmediately($args['payload']);
+        }
+    }
+
     public function fail(): void
     {
         $response = $this->response();
@@ -42,7 +64,7 @@ final class DispatcherTestController extends Controller
         $response->setWebSocketClose(4001, 'disconnect');
         $response->setOpCode(WEBSOCKET_OPCODE_BINARY);
         $response->setFlags(0);
-        throw $this->caller()->getArgs()['error'];
+        throw $this->caller()->args['error'];
     }
 }
 
@@ -56,7 +78,7 @@ final class LocalExceptionController extends Controller
 
     public function handle(): void
     {
-        throw $this->caller()->getArgs()['error'];
+        throw $this->caller()->args['error'];
     }
 
     protected function onException(Throwable $throwable): void
@@ -69,8 +91,8 @@ final class LocalExceptionController extends Controller
 
     protected function afterAction(?string $actionName): void
     {
-        if (isset($this->caller()->getArgs()['afterError'])) {
-            throw $this->caller()->getArgs()['afterError'];
+        if (isset($this->caller()->args['afterError'])) {
+            throw $this->caller()->args['afterError'];
         }
         $this->response()->setMessage($this->response()->getMessage().' / after');
     }
@@ -112,11 +134,11 @@ final class ExceptionFlowParser implements ParserInterface
             throw $this->decodeError;
         }
 
-        $request = new Caller();
-        $request->setControllerClass(DispatcherTestController::class);
-        $request->setAction($this->actionError === null ? 'handle' : 'fail');
-        $request->setArgs(['error' => $this->actionError]);
-        return $request;
+        return new Caller(
+            DispatcherTestController::class,
+            $this->actionError === null ? 'handle' : 'fail',
+            ['error' => $this->actionError]
+        );
     }
 
     public function encode(Response $response, Tcp|Udp $client): ?string
@@ -181,11 +203,7 @@ final class WithoutResponseParser implements ParserInterface
 
     public function decode(string $raw, Tcp|Udp $client): ?Caller
     {
-        $caller = new Caller();
-        $caller->setControllerClass(WithoutResponseController::class);
-        $caller->setAction('handle');
-
-        return $caller;
+        return new Caller(WithoutResponseController::class, 'handle');
     }
 
     public function encode(Response $response, Tcp|Udp $client): ?string
@@ -200,7 +218,7 @@ final class CloseResponseController extends Controller
 {
     public function handle(): void
     {
-        $args = $this->caller()->getArgs();
+        $args = $this->caller()->args;
         $response = $this->response();
         $response->setStatus($args['status']);
         $response->setWebSocketClose($args['code'] ?? SWOOLE_WEBSOCKET_CLOSE_NORMAL, $args['reason'] ?? '');
@@ -217,12 +235,7 @@ final class CloseResponseParser implements ParserInterface
 
     public function decode(string $raw, Tcp|Udp $client): ?Caller
     {
-        $caller = new Caller();
-        $caller->setControllerClass(CloseResponseController::class);
-        $caller->setAction('handle');
-        $caller->setArgs($this->responseOptions);
-
-        return $caller;
+        return new Caller(CloseResponseController::class, 'handle', $this->responseOptions);
     }
 
     public function encode(Response $response, Tcp|Udp $client): ?string
@@ -306,7 +319,7 @@ final class DispatcherTest extends TestCase
     public function testRejectsInvalidControllerBeforeConstruction(): void
     {
         $caller = new Caller();
-        $caller->setControllerClass(UnsafeControllerTarget::class);
+        $caller->controllerClass = UnsafeControllerTarget::class;
         $handled = [];
 
         $this->dispatcher($caller, false, $handled)->dispatchTcp(new RecordingServer(), 'request', 1, 0);
@@ -318,9 +331,7 @@ final class DispatcherTest extends TestCase
 
     public function testRoutesEncodeExceptionToExceptionHandler(): void
     {
-        $caller = new Caller();
-        $caller->setControllerClass(DispatcherTestController::class);
-        $caller->setAction('handle');
+        $caller = new Caller(DispatcherTestController::class, 'handle');
         $handled = [];
 
         $this->dispatcher($caller, true, $handled)->dispatchTcp(new RecordingServer(), 'request', 1, 0);
@@ -331,9 +342,7 @@ final class DispatcherTest extends TestCase
 
     public function testOnlyUnhandledControllerExceptionsReachDispatcher(): void
     {
-        $request = new Caller();
-        $request->setControllerClass(LocalExceptionController::class);
-        $request->setAction('handle');
+        $request = new Caller(LocalExceptionController::class, 'handle');
         $parser = $this->createStub(ParserInterface::class);
         $parser->method('decode')->willReturn($request);
         $parser->method('encode')->willReturnCallback(static fn(Response $r) => $r->getMessage());
@@ -346,14 +355,14 @@ final class DispatcherTest extends TestCase
         $dispatcher = new Dispatcher($config);
         $server = new RecordingServer();
 
-        $request->setArgs(['error' => new DomainException()]);
+        $request->args = ['error' => new DomainException()];
         $dispatcher->dispatchTcp($server, 'local', 1, 0);
         self::assertSame([], $errors);
         self::assertSame([[1, 'handled locally / after', -1]], $server->sent);
         self::assertSame([], $server->closed);
 
         $error = new RuntimeException();
-        $request->setArgs(['error' => $error]);
+        $request->args = ['error' => $error];
         $dispatcher->dispatchTcp($server, 'global', 1, 0);
         self::assertSame([[$error, $request]], $errors);
         self::assertCount(2, $server->sent);
@@ -362,11 +371,9 @@ final class DispatcherTest extends TestCase
 
     public function testImmediateResponseIsNotRepeatedWhenAfterActionThrows(): void
     {
-        $request = new Caller();
-        $request->setControllerClass(LocalExceptionController::class);
-        $request->setAction('sendNow');
+        $request = new Caller(LocalExceptionController::class, 'sendNow');
         $error = new RuntimeException('after');
-        $request->setArgs(['afterError' => $error]);
+        $request->args = ['afterError' => $error];
         $parser = $this->createMock(ParserInterface::class);
         $parser->method('decode')->willReturn($request);
         $parser->expects(self::never())->method('encode');
@@ -386,12 +393,10 @@ final class DispatcherTest extends TestCase
 
     public function testOnlyFinalControllerFailureReachesGlobalHandler(): void
     {
-        $request = new Caller();
-        $request->setControllerClass(LocalExceptionController::class);
-        $request->setAction('handle');
+        $request = new Caller(LocalExceptionController::class, 'handle');
         $actionError = new RuntimeException('action');
         $afterError = new Error('after');
-        $request->setArgs(['error' => $actionError, 'afterError' => $afterError]);
+        $request->args = ['error' => $actionError, 'afterError' => $afterError];
         $handled = [];
         $this->dispatcher($request, false, $handled)->dispatchTcp(new RecordingServer(), 'request', 1, 0);
 
@@ -413,7 +418,7 @@ final class DispatcherTest extends TestCase
             Tcp|Udp $client,
             string $raw
         ) use (&$received) {
-            $received[] = [$e, $request, $response, $response->getMessage(), $server, $client->getFd(), $raw];
+            $received[] = [$e, $request, $response, $response->getMessage(), $server, $client->fd, $raw];
             $response->setMessage('invalid request');
         });
 
@@ -461,6 +466,25 @@ final class DispatcherTest extends TestCase
         self::assertSame([[16, false]], $server->closed);
     }
 
+    public function testNestedDispatchKeepsOriginalConnectionEvenWithSharedCaller(): void
+    {
+        $shared = new Caller(DispatcherTestController::class, 'nested');
+        $parser = $this->createStub(ParserInterface::class);
+        $parser->method('decode')->willReturn($shared);
+        $parser->method('encode')->willReturnCallback(static fn(Response $r) => $r->getMessage());
+        $dispatcher = $this->transportDispatcher($parser);
+        $server = new RecordingServer();
+        $shared->args['dispatchInner'] = static fn() => $dispatcher->dispatchTcp($server, 'inner', 20, 0);
+
+        $dispatcher->dispatchTcp($server, 'outer', 10, 0);
+
+        self::assertSame([
+            [20, 'direct-20', -1], [20, 'auto-20', -1],
+            [10, 'direct-10', -1], [10, 'auto-10', -1],
+        ], $server->sent);
+        self::assertSame([[20, false], [10, false]], $server->closed);
+    }
+
     public function testNestedDispatchDoesNotShareRequestOrResponse(): void
     {
         $parser = new ExceptionFlowParser();
@@ -468,13 +492,13 @@ final class DispatcherTest extends TestCase
         $config = new Config($parser);
         $server = new RecordingServer();
         $dispatcher = new Dispatcher($config);
-        $config->setOnException(static function (Throwable $e, ?Caller $request, Response $response) use (
-            $parser, $server, $dispatcher
-        ): void {
+        $config->setOnException(static function (
+            Throwable $e, ?Caller $request, Response $response, Server $server, Tcp|Udp $client
+        ) use ($parser, $dispatcher): void {
             $parser->actionError = null;
             $dispatcher->dispatchTcp($server, 'inner', 22, 0);
             $response->setStatus(ResponseStatus::RESPONSE_AND_CLOSE);
-            $response->setMessage('outer-'.$request->getClient()->getFd());
+            $response->setMessage('outer-'.$client->fd);
         });
         $dispatcher->dispatchTcp($server, 'outer', 21, 0);
         self::assertSame([[22, 'OK|ok', -1], [21, 'RESPONSE_AND_CLOSE|outer-21', -1]], $server->sent);
@@ -488,8 +512,10 @@ final class DispatcherTest extends TestCase
         $parser->actionError = new RuntimeException('private failure');
         $config = new Config($parser);
         $calls = [];
-        $config->setOnException(static function (Throwable $e, ?Caller $request, Response $response) use (&$calls) {
-            $calls[] = [$e, $request->getAction(), $request->getClient()->getFd(), $response->getMessage(),
+        $config->setOnException(static function (
+            Throwable $e, ?Caller $request, Response $response, Server $server, Tcp|Udp $client
+        ) use (&$calls) {
+            $calls[] = [$e, $request->action, $client->fd, $response->getMessage(),
                 $response->getStatus(), $response->getCode(), $response->getReason()];
             $response->setStatus(ResponseStatus::RESPONSE_AND_CLOSE);
             $response->setMessage('request failed');
@@ -515,8 +541,8 @@ final class DispatcherTest extends TestCase
         $config->setOnException(static function (
             Throwable $e, ?Caller $request, Response $response, Server $server, Tcp|Udp $client, string $raw
         ) use (&$calls) {
-            $calls[] = [$e, $request->getAction(), $response->getMessage(), $server, $client->getPort(), $raw];
-            self::assertSame($request->getClient(), $client);
+            $calls[] = [$e, $request->action, $response->getMessage(), $server, $client->port, $raw];
+            self::assertInstanceOf(Udp::class, $client);
             $response->setMessage('encoding failed');
         });
         $server = new RecordingServer();
@@ -626,8 +652,8 @@ final class DispatcherTest extends TestCase
 
         self::assertInstanceOf(Tcp::class, $parser->decodedClient);
         self::assertNotInstanceOf(WebSocket::class, $parser->decodedClient);
-        self::assertSame(12, $parser->decodedClient->getFd());
-        self::assertSame(3, $parser->decodedClient->getReactorId());
+        self::assertSame(12, $parser->decodedClient->fd);
+        self::assertSame(3, $parser->decodedClient->reactorId);
         self::assertSame($parser->decodedClient, $parser->encodedClient);
     }
 
@@ -644,9 +670,9 @@ final class DispatcherTest extends TestCase
         );
 
         self::assertInstanceOf(Udp::class, $parser->decodedClient);
-        self::assertSame(7, $parser->decodedClient->getServerSocket());
-        self::assertSame('127.0.0.1', $parser->decodedClient->getAddress());
-        self::assertSame(9501, $parser->decodedClient->getPort());
+        self::assertSame(7, $parser->decodedClient->serverSocket);
+        self::assertSame('127.0.0.1', $parser->decodedClient->address);
+        self::assertSame(9501, $parser->decodedClient->port);
         self::assertSame($parser->decodedClient, $parser->encodedClient);
     }
 
@@ -656,18 +682,56 @@ final class DispatcherTest extends TestCase
         $frame->fd = 15;
         $frame->data = 'message';
         $frame->opcode = WEBSOCKET_OPCODE_TEXT;
-        $frame->finish = true;
+        $frame->flags = SWOOLE_WEBSOCKET_FLAG_FIN;
         $parser = new CapturingParser();
 
         $this->transportDispatcher($parser)
             ->dispatchWebSocket(new RecordingServer(), $frame);
 
         self::assertInstanceOf(WebSocket::class, $parser->decodedClient);
-        self::assertSame(15, $parser->decodedClient->getFd());
-        self::assertSame('message', $parser->decodedClient->getData());
-        self::assertSame(WEBSOCKET_OPCODE_TEXT, $parser->decodedClient->getOpCode());
-        self::assertTrue($parser->decodedClient->getIsFinish());
+        self::assertSame(15, $parser->decodedClient->fd);
+        self::assertSame('message', $parser->decodedClient->data);
+        self::assertSame(WEBSOCKET_OPCODE_TEXT, $parser->decodedClient->opCode);
+        self::assertTrue($parser->decodedClient->isFinish());
         self::assertSame($parser->decodedClient, $parser->encodedClient);
+    }
+
+    public static function webSocketFrames(): iterable
+    {
+        $fin = SWOOLE_WEBSOCKET_FLAG_FIN;
+        yield 'binary fragment' => [WEBSOCKET_OPCODE_BINARY, 0, "\xff\xaa", true];
+        foreach ([WEBSOCKET_OPCODE_PING, WEBSOCKET_OPCODE_PONG] as $opCode) {
+            yield "control {$opCode} at limit" => [$opCode, $fin, str_repeat('a', 125), true];
+            yield "control {$opCode} oversized" => [$opCode, $fin, str_repeat('关', 42), false];
+            yield "control {$opCode} fragmented" => [$opCode, 0, '', false];
+        }
+    }
+
+    #[\PHPUnit\Framework\Attributes\DataProvider('webSocketFrames')]
+    public function testImmediateAndEncodedFramesUseSameWebSocketRules(
+        int $opCode, int $flags, string $payload, bool $valid
+    ): void {
+        foreach ([true, false] as $immediate) {
+            $caller = new Caller(DispatcherTestController::class, 'webSocketFrame', compact(
+                'opCode', 'flags', 'payload', 'immediate'
+            ));
+            $parser = $this->createMock(ParserInterface::class);
+            $parser->method('decode')->willReturn($caller);
+            $parser->expects($immediate ? self::never() : self::once())->method('encode')->willReturn($payload);
+            $server = new RecordingServer();
+            $frame = new Frame();
+            $frame->fd = 42;
+
+            try {
+                $this->transportDispatcher($parser)->dispatchWebSocket($server, $frame);
+                self::assertTrue($valid);
+                self::assertSame([[42, $payload, $opCode, $flags]], $server->pushed);
+            } catch (InvalidArgumentException $e) {
+                self::assertFalse($valid);
+                self::assertSame([], $server->pushed);
+                self::assertSame([[42, SWOOLE_WEBSOCKET_CLOSE_NORMAL, '']], $server->disconnected);
+            }
+        }
     }
 
     public function testOneDispatcherCanUseAllThreeTransports(): void
@@ -729,7 +793,7 @@ final class DispatcherTest extends TestCase
         $frame->fd = 22;
         $frame->data = 'request';
         $frame->opcode = WEBSOCKET_OPCODE_TEXT;
-        $frame->finish = true;
+        $frame->flags = SWOOLE_WEBSOCKET_FLAG_FIN;
         $server = new RecordingServer();
 
         $this->transportDispatcher(new ResponseParser('ws-response'))
@@ -867,9 +931,7 @@ final class DispatcherTest extends TestCase
 
     public function testEncodeFailureHonorsHandlerCloseWithoutResending(): void
     {
-        $caller = new Caller();
-        $caller->setControllerClass(DispatcherTestController::class);
-        $caller->setAction('handle');
+        $caller = new Caller(DispatcherTestController::class, 'handle');
         $config = new Config(new DispatcherTestParser($caller, true));
         $errors = [];
         $config->setOnException(static function (Throwable $e, ?Caller $request, Response $response) use (&$errors) {

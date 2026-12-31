@@ -89,11 +89,7 @@ final class ControllerClientParser implements ParserInterface
 {
     public function decode(string $raw, Tcp|Udp $client): ?Caller
     {
-        $caller = new Caller();
-        $caller->setControllerClass(ClientInspectionController::class);
-        $caller->setAction('inspect');
-
-        return $caller;
+        return new Caller(ClientInspectionController::class, 'inspect');
     }
 
     public function encode(Response $response, Tcp|Udp $client): ?string
@@ -108,28 +104,28 @@ final class ClientInspectionController extends Controller
 
     public function inspect(): void
     {
-        $client = $this->caller()->getClient();
+        $client = $this->client();
 
         if ($client instanceof WebSocket) {
             self::$connection = [
                 'type' => 'websocket',
-                'fd' => $client->getFd(),
-                'data' => $client->getData(),
-                'opcode' => $client->getOpCode(),
-                'finish' => $client->getIsFinish(),
+                'fd' => $client->fd,
+                'data' => $client->data,
+                'opcode' => $client->opCode,
+                'finish' => $client->isFinish(),
             ];
         } elseif ($client instanceof Tcp) {
             self::$connection = [
                 'type' => 'tcp',
-                'fd' => $client->getFd(),
-                'reactorId' => $client->getReactorId(),
+                'fd' => $client->fd,
+                'reactorId' => $client->reactorId,
             ];
         } else {
             self::$connection = [
                 'type' => 'udp',
-                'serverSocket' => $client->getServerSocket(),
-                'address' => $client->getAddress(),
-                'port' => $client->getPort(),
+                'serverSocket' => $client->serverSocket,
+                'address' => $client->address,
+                'port' => $client->port,
             ];
         }
     }
@@ -246,7 +242,7 @@ final class ControllerTest extends TestCase
     public function testRejectsNonPublicStaticInternalAndMagicMethods(): void
     {
         foreach ([
-            'privateHelper', 'protectedHelper', 'staticHelper', '__hook', '__setContext', '__executeAction',
+            'privateHelper', 'protectedHelper', 'staticHelper', 'client', '__hook', '__setContext', '__executeAction',
             'onRequest', '__serialize', '__unserialize', '__construct',
         ] as $action) {
             self::assertSame('not-found', $this->dispatchAction($action)->calledAction, $action);
@@ -301,7 +297,7 @@ final class ControllerTest extends TestCase
         $frame->fd = 32;
         $frame->data = 'frame-data';
         $frame->opcode = WEBSOCKET_OPCODE_BINARY;
-        $frame->finish = false;
+        $frame->flags = 0;
 
         $this->dispatcher()
             ->dispatchWebSocket(new ImmediateResponseServer(true), $frame);
@@ -401,12 +397,11 @@ final class ControllerTest extends TestCase
         $this->invokeController($controller, 'handle');
     }
 
-    public function testContextInjectionDoesNotReadClient(): void
+    public function testContextAcceptsCallerWithOnlyAnAction(): void
     {
-        $caller = new Caller();
-        $caller->setAction('allowed');
+        $caller = new Caller(action: 'allowed');
         $controller = new PublicActionController();
-        $controller->__setContext(testServer(), $caller, new Response());
+        $controller->__setContext(testServer(), new Tcp(1, 0), $caller, new Response());
         $controller->__hook();
 
         self::assertSame('allowed', $controller->calledAction);
@@ -429,11 +424,9 @@ final class ControllerTest extends TestCase
 
     private function immediateResponse(Tcp|Udp $client, Server $server): ImmediateResponseController
     {
-        $caller = new Caller();
-        $caller->setClient($client);
-        $caller->setAction('sendNow');
+        $caller = new Caller(action: 'sendNow');
         $controller = new ImmediateResponseController();
-        $controller->__setContext($server, $caller, new Response());
+        $controller->__setContext($server, $client, $caller, new Response());
         $controller->__hook();
 
         return $controller;
@@ -441,10 +434,8 @@ final class ControllerTest extends TestCase
 
     private function invokeController(Controller $controller, string $action): void
     {
-        $caller = new Caller();
-        $caller->setClient(new Tcp(1, 0));
-        $caller->setAction($action);
-        $controller->__setContext(testServer(), $caller, new Response());
+        $caller = new Caller(action: $action);
+        $controller->__setContext(testServer(), new Tcp(1, 0), $caller, new Response());
         $controller->__hook();
     }
 }

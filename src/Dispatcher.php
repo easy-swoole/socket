@@ -16,6 +16,7 @@ use EasySwoole\Socket\Client\Tcp;
 use EasySwoole\Socket\Client\Udp;
 use EasySwoole\Socket\Client\WebSocket;
 use EasySwoole\Socket\Exception\InvalidController;
+use EasySwoole\Socket\Internal\Sender;
 use Swoole\Server;
 use Swoole\WebSocket\Frame;
 use Swoole\WebSocket\Server as WebSocketServer;
@@ -63,9 +64,8 @@ class Dispatcher
             try {
                 $caller = $parser->decode($data, $client);
                 if ($caller !== null) {
-                    $caller->setClient($client);
                     $controller = $this->createController($caller);
-                    $controller->__setContext($server, $caller, $response);
+                    $controller->__setContext($server, $client, $caller, $response);
                     $controller->__hook();
                 }
             } catch (Throwable $exception) {
@@ -105,7 +105,7 @@ class Dispatcher
 
     private function createController(Caller $caller): Controller
     {
-        $class = $caller->getControllerClass();
+        $class = $caller->controllerClass;
         if ($class === null || !is_a($class, Controller::class, true)) {
             throw new InvalidController('invalid controller class: '.var_export($class, true));
         }
@@ -115,42 +115,33 @@ class Dispatcher
 
     private function send(Server $server, Tcp|Udp $client, Response $response, string $data): void
     {
-        if ($client instanceof Tcp && !$server->exist($client->getFd())) {
+        if ($client instanceof Tcp && !$server->exist($client->fd)) {
             return;
         }
 
-        if ($client instanceof WebSocket) {
-            $operation = 'push';
-            /** @var WebSocketServer $server */
-            $sent = $server->push(
-                $client->getFd(), $data, $response->getOpCode(), $response->getFlags()
-            );
-        } elseif ($client instanceof Tcp) {
-            $operation = 'send';
-            $sent = $server->send($client->getFd(), $data);
-        } else {
-            $operation = 'sendto';
-            $sent = $server->sendto($client->getAddress(), $client->getPort(), $data, $client->getServerSocket());
-        }
-
-        if (!$sent) {
+        if (!Sender::send($server, $client, $response, $data)) {
+            $operation = match (true) {
+                $client instanceof WebSocket => 'push',
+                $client instanceof Tcp => 'send',
+                default => 'sendto',
+            };
             throw new \RuntimeException("Swoole server {$operation} failed", swoole_last_error());
         }
     }
 
     private function close(Server $server, Tcp|Udp $client, Response $response): void
     {
-        if ($client instanceof Udp || !$server->exist($client->getFd())) {
+        if ($client instanceof Udp || !$server->exist($client->fd)) {
             return;
         }
 
         if ($client instanceof WebSocket) {
             /** @var WebSocketServer $server */
             $server->disconnect(
-                $client->getFd(), $response->getCode(), $response->getReason()
+                $client->fd, $response->getCode(), $response->getReason()
             );
         } else {
-            $server->close($client->getFd());
+            $server->close($client->fd);
         }
     }
 }

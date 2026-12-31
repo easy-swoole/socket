@@ -12,15 +12,16 @@ namespace EasySwoole\Socket\AbstractInterface;
 use EasySwoole\Socket\Bean\Caller;
 use EasySwoole\Socket\Bean\Response;
 use EasySwoole\Socket\Client\Tcp;
-use EasySwoole\Socket\Client\WebSocket;
+use EasySwoole\Socket\Client\Udp;
+use EasySwoole\Socket\Internal\Sender;
 use Swoole\Server;
-use Swoole\WebSocket\Server as WebSocketServer;
 
 abstract class Controller
 {
     private Response $response;
     private Caller $caller;
     private Server $server;
+    private Tcp|Udp $client;
 
     private const MAGIC_METHODS = [
         '__construct', '__destruct', '__call', '__callstatic', '__get', '__set',
@@ -84,34 +85,25 @@ abstract class Controller
 
     protected function responseImmediately(string $string): bool
     {
-        $client = $this->caller->getClient();
-        if ($client instanceof WebSocket) {
-            /** @var WebSocketServer $server */
-            $server = $this->server;
-            return $server->push($client->getFd(), $string);
-        }
-        if ($client instanceof Tcp) {
-            return $this->server->send($client->getFd(), $string);
-        }
-
-        return $this->server->sendto(
-            $client->getAddress(),
-            $client->getPort(),
-            $string,
-            $client->getServerSocket()
-        );
+        return Sender::send($this->server, $this->client, $this->response, $string);
     }
 
-    protected function caller():Caller
+    protected function client(): Tcp|Udp
+    {
+        return $this->client;
+    }
+
+    protected function caller(): Caller
     {
         return $this->caller;
     }
 
-    final public function __setContext(Server $server, Caller $request, Response $response): void
+    final public function __setContext(Server $server, Tcp|Udp $client, Caller $caller, Response $response): void
     {
-        $this->caller = $request;
-        $this->response = $response;
         $this->server = $server;
+        $this->client = $client;
+        $this->caller = $caller;
+        $this->response = $response;
     }
 
     final public function __hook(): void

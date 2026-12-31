@@ -8,53 +8,24 @@
 
 namespace EasySwoole\Socket\Client;
 
-
-use Swoole\Websocket\Frame;
+use Swoole\WebSocket\Frame;
 
 class WebSocket extends Tcp
 {
-    private ?string $data = null;
-    private ?int $opCode = null;
-    private ?bool $isFinish = null;
+    public readonly string $data;
+    public readonly int $opCode;
+    public readonly int $flags;
 
-    public function __construct(?Frame $frame = null)
+    public function __construct(Frame $frame)
     {
-        parent::__construct($frame?->fd);
-
-        if($frame){
-            $this->data = $frame->data;
-            $this->opCode = $frame->opcode;
-            $this->isFinish = $frame->finish;
-        }
+        parent::__construct($frame->fd);
+        $this->data = $frame->data;
+        $this->opCode = $frame->opcode;
+        $this->flags = $frame->flags;
     }
 
-    public function getData(): ?string
+    public function isFinish(): bool
     {
-        return $this->data;
-    }
-
-    public function setData(?string $data): void
-    {
-        $this->data = $data;
-    }
-
-    public function getOpCode(): ?int
-    {
-        return $this->opCode;
-    }
-
-    public function setOpCode(?int $opCode): void
-    {
-        $this->opCode = $opCode;
-    }
-
-    public function getIsFinish(): ?bool
-    {
-        return $this->isFinish;
-    }
-
-    public function setIsFinish(?bool $isFinish): void
-    {
-        $this->isFinish = $isFinish;
+        return ($this->flags & SWOOLE_WEBSOCKET_FLAG_FIN) !== 0;
     }
 }

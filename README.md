@@ -23,6 +23,8 @@ Dispatcher 为每次分发创建独立的 `Response`，按两个阶段执行。
 
 Dispatcher 最后在 `finally` 中按需关闭连接。业务通过 `responseImmediately()` 直接发送的消息独立于自动响应。
 
+这两个阶段的顺序只针对单次分发。开启协程后，同一条长连接上的多个请求可能并发执行，后到的请求可能先回包。如果其中一个请求关闭连接，其他尚未完成的请求可能无法回包。需要按序响应时，客户端应收到完整响应后再发下一条请求。允许并发时，业务协议应提供请求 ID 并约定何时可以关闭连接。
+
 ## Parser
 
 Parser 负责协议解析和响应编码：
@@ -42,12 +44,11 @@ final class JsonParser implements ParserInterface
     {
         $payload = json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
 
-        $caller = new Caller();
-        $caller->setControllerClass(EchoController::class);
-        $caller->setAction($payload['action'] ?? null);
-        $caller->setArgs($payload['args'] ?? []);
-
-        return $caller;
+        return new Caller(
+            controllerClass: EchoController::class,
+            action: $payload['action'] ?? null,
+            args: $payload['args'] ?? []
+        );
     }
 
     public function encode(Response $response, Tcp|Udp $client): ?string
@@ -62,15 +63,15 @@ final class JsonParser implements ParserInterface
 
 `decode()` 返回 `null` 时不会执行控制器。`encode()` 返回 `null` 时，本次响应不会发送数据。
 
-同一 Dispatcher 会复用 Config 中的 Parser 实例。为避免并发请求之间互相覆盖，请把单次请求的数据保存在局部变量、`Caller` 或 `Response` 中。
+同一 Dispatcher 会复用 Config 中的 Parser 实例。每次解码时请创建独立的 `Caller`，避免并发请求覆盖彼此的业务数据。`controllerClass`、`action` 和 `args` 是可写的公共属性，可以在构造时传入，也可以分步赋值。
 
-WebSocket 客户端类继承自 `Tcp`，因此接口统一使用 `Tcp|Udp`。需要读取 WebSocket 帧信息时可使用 `instanceof WebSocket` 判断。
+连接信息由 Dispatcher 单独传入，控制器通过 `$this->client()` 访问。连接属性只读。`WebSocket` 继承自 `Tcp`，区分传输方式时先判断 `instanceof WebSocket`。接收帧的 `isFinish()` 根据 `flags` 中的 FIN 位判断。
 
 ## Controller
 
 Controller 按黑名单规则识别 action。静态方法、`protected` 和 `private` 方法、PHP 魔术方法以及 `Controller` 基类定义的内部方法均不可作为 action。即使子类将 `onRequest()` 等内部方法改为 `public`，也只会在对应的生命周期阶段调用。
 
-其余 `public` 实例方法均可作为 action，包括从业务父类继承的方法和 Trait 提供的方法。分发时按方法声明的大小写匹配名称，不检查参数个数。框架仍然无参调用 action，业务参数可从 `$this->caller()->getArgs()` 读取。若方法声明了必填参数，PHP 抛出的 `ArgumentCountError` 会先交给控制器的 `onException()`，不会触发 `actionNotFound()`。
+其余 `public` 实例方法均可作为 action，包括从业务父类继承的方法和 Trait 提供的方法。分发时按方法声明的大小写匹配名称，不检查参数个数。框架仍然无参调用 action，业务参数可从 `$this->caller()->args` 读取。若方法声明了必填参数，PHP 抛出的 `ArgumentCountError` 会先交给控制器的 `onException()`，不会触发 `actionNotFound()`。
 
 ```php
 <?php
@@ -90,7 +91,7 @@ final class EchoController extends Controller
     public function echo(): void
     {
         $this->response()->setMessage([
-            'args' => $this->caller()->getArgs(),
+            'args' => $this->caller()->args,
             'client' => $this->clientInformation(),
         ]);
     }
@@ -116,31 +117,32 @@ final class EchoController extends Controller
 
     private function clientInformation(): array
     {
-        $client = $this->caller()->getClient();
+        $client = $this->client();
 
         if ($client instanceof WebSocket) {
             return [
                 'type' => 'websocket',
-                'fd' => $client->getFd(),
-                'data' => $client->getData(),
-                'opcode' => $client->getOpCode(),
-                'finish' => $client->getIsFinish(),
+                'fd' => $client->fd,
+                'data' => $client->data,
+                'opcode' => $client->opCode,
+                'flags' => $client->flags,
+                'finish' => $client->isFinish(),
             ];
         }
 
         if ($client instanceof Tcp) {
             return [
                 'type' => 'tcp',
-                'fd' => $client->getFd(),
-                'reactorId' => $client->getReactorId(),
+                'fd' => $client->fd,
+                'reactorId' => $client->reactorId,
             ];
         }
 
         return [
             'type' => 'udp',
-            'serverSocket' => $client->getServerSocket(),
-            'address' => $client->getAddress(),
-            'port' => $client->getPort(),
+            'serverSocket' => $client->serverSocket,
+            'address' => $client->address,
+            'port' => $client->port,
         ];
     }
 }
@@ -148,7 +150,7 @@ final class EchoController extends Controller
 
 `responseImmediately()` 发送原始字节，不经过 Parser。使用下面的 TCP 长度协议时，应传入已经封包的字节串，例如 `$this->responseImmediately(Protocol::pack($body))`。需要统一编码时，可设置 `Response` 交给 Dispatcher 自动发送。
 
-`responseImmediately()` 直接返回 Swoole `send()`、`sendto()` 或 `push()` 的布尔结果。它不检查连接是否存在，也不会改变响应状态。只需立即回包时，业务应设置 `WITHOUT_RESPONSE`，以免随后再自动响应。
+`responseImmediately()` 直接返回 Swoole `send()`、`sendto()` 或 `push()` 的布尔结果。它不检查连接是否存在，也不会改变响应状态。只需立即回包时，业务应设置 `WITHOUT_RESPONSE`，以免随后再自动响应。WebSocket 的立即回包和自动响应都使用发送时 `Response` 上的 opcode 和 flags。
 
 ## Config
 
@@ -162,7 +164,7 @@ $config = new Config(new JsonParser());
 
 ### 控制器异常
 
-Dispatcher 先调用 `__setContext($server, $caller, $response)`，再调用无参的 `__hook()`。控制器在入口记录本次 action 名称。`onRequest()` 返回 `false` 时跳过 action 和 `actionNotFound()`。`afterAction()` 在 `finally` 中执行一次，即使请求被拦截或控制器抛出异常也会执行。
+Dispatcher 先调用 `__setContext($server, $client, $caller, $response)`，再调用无参的 `__hook()`。控制器在入口记录本次 action 名称。`onRequest()` 返回 `false` 时跳过 action 和 `actionNotFound()`。`afterAction()` 在 `finally` 中执行一次，即使请求被拦截或控制器抛出异常也会执行。
 
 请求处理和 `afterAction()` 抛出的异常分别交给控制器的 `onException(\Throwable $throwable): void`。该方法可以通过 `$this->response()` 写入业务响应，正常返回表示已处理当前异常。基类默认原样抛出。若两次异常都向外抛出，Dispatcher 收到的是后一次异常，前一次异常保留在异常链中。
 
@@ -211,6 +213,9 @@ $config->setOnException(static function (
 
 **接口迁移**　移除 `SocketType` 参数和 `setParser()` 调用，将 `setOnExceptionHandler()` 改为 `setOnException()`，并按上面的顺序调整回调参数。控制器基类已移除空构造函数，子类直接继承它时应移除 `parent::__construct()` 调用。
 
+- 控制器中的 `$this->caller()->getClient()` 改为 `$this->client()`。全局异常回调直接使用第五个参数 `$client`。原有名为 `client` 的 action 需要改名。
+- 业务参数通过 `$this->caller()->args` 读取。连接字段改用只读属性，例如 `$client->fd`。移除绑定或修改连接的 setter 调用。
+
 ## Response 状态
 
 `ResponseStatus` 提供四种传输行为。
@@ -239,7 +244,9 @@ $response->setWebSocketClose(SWOOLE_WEBSOCKET_CLOSE_NORMAL, 'normal closure');
 $response->setStatus(ResponseStatus::RESPONSE_AND_CLOSE);
 ```
 
-WebSocket 推送使用当前 Swoole flags 语义：
+仅通过 `ResponseStatus::CLOSE` 或 `RESPONSE_AND_CLOSE` 关闭 WebSocket。`setOpCode()` 拒绝 `WEBSOCKET_OPCODE_CLOSE`，避免重复发送关闭帧。Ping 和 Pong 需要设置 FIN，载荷最多 125 字节。自动响应按 Parser 编码后的字节数检查，立即回包按传入的原始字节数检查。违反这些约束会抛出 `InvalidArgumentException`。
+
+发送二进制消息时可设置 opcode 和 flags。
 
 ```php
 $response->setOpCode(WEBSOCKET_OPCODE_BINARY);
