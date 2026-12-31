@@ -150,7 +150,7 @@ class Dispatcher
                 $client->getFd(), $response->getCode(), $response->getReason()
             );
         } else {
-            $server->close($client->getFd(), $response->isReset());
+            $server->close($client->getFd());
         }
     }
 }

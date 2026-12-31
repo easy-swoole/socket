@@ -60,11 +60,51 @@ final class ProtocolTest extends TestCase
     public function testSocketReaderRejectsInvalidTimeout(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('socket read timeout must be greater than zero');
+        $this->expectExceptionMessage('socket timeout must be greater than zero');
 
         $this->withPeer(static function (Client $client, Socket $peer): void {
             Protocol::socketReader($peer, 0);
         });
+    }
+
+    public function testInvalidTimeoutRejectedBeforeConnecting(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        new Client(address: '/tmp/socket-test.sock', timeout: 0);
+    }
+
+    public function testClientReadAndWriteRejectInvalidTimeouts(): void
+    {
+        $this->withPeer(static function (Client $client): void {
+            foreach ([0, -2, NAN, INF] as $timeout) {
+                foreach (['send', 'recv'] as $operation) {
+                    try {
+                        if ($operation === 'send') {
+                            $client->send('data', $timeout);
+                        } else {
+                            $client->recv($timeout);
+                        }
+                        self::fail("Invalid {$operation} timeout accepted");
+                    } catch (InvalidArgumentException $e) {
+                        self::assertFalse($client->isClosed());
+                    }
+                }
+            }
+        });
+    }
+
+    public function testDeadlineExpiredAfterHeaderReportsTimeoutWithoutReadingBody(): void
+    {
+        $socket = $this->createMock(Socket::class);
+        $socket->expects(self::once())->method('recvAll')->willReturnCallback(static function () {
+            usleep(2000);
+            return pack('N', 4);
+        });
+        $socket->expects(self::once())->method('close')->willReturn(true);
+
+        self::assertNull(Protocol::socketReader($socket, 0.001));
+        self::assertSame(SWOOLE_ERROR_CO_TIMEDOUT, $socket->errCode);
+        self::assertStringContainsString('timed out', $socket->errMsg);
     }
 
     public function testSocketReaderUsesOneTimeoutForHeaderAndBody(): void
@@ -149,7 +189,7 @@ final class ProtocolTest extends TestCase
         $this->withPeer(function (Client $client, Socket $peer): void {
             $body = str_repeat("a\0", 32);
             self::assertSame(68, $client->send($body));
-            self::assertSame(4, $client->send('', timeout: 1.0));
+            self::assertSame(4, $client->send('', timeout: -1));
             self::assertSame($body, Protocol::socketReader($peer, 1, 64));
             self::assertSame('', Protocol::socketReader($peer, 1, 64));
             self::assertSame(68, Protocol::socketWriter($peer, $body));
@@ -166,7 +206,7 @@ final class ProtocolTest extends TestCase
                 Protocol::socketWriter($peer, 'delayed');
             });
             self::assertSame('delayed', $client->recv());
-            self::assertTrue($client->isConnected());
+            self::assertFalse($client->isClosed());
             self::assertSame(0, $client->getErrCode());
         });
     }
@@ -179,7 +219,7 @@ final class ProtocolTest extends TestCase
             Protocol::socketWriter($peer, 'pong');
             self::assertSame('pong', $client->recv());
             self::assertNull($client->recv(0.02));
-            self::assertFalse($client->isConnected());
+            self::assertTrue($client->isClosed());
             self::assertSame($client->client()->errCode, $client->getErrCode());
             self::assertNotSame('', $client->getErrMsg());
             self::assertSame('', $peer->recv(1, 1));
@@ -188,7 +228,7 @@ final class ProtocolTest extends TestCase
 
     public function testShortWriteClosesClientWithDefaultAndExplicitTimeouts(): void
     {
-        foreach ([0.0, 0.02] as $timeout) {
+        foreach ([null, 0.02] as $timeout) {
             $this->withPeer(function (Client $client, Socket $peer) use ($timeout): void {
                 $socket = $client->client();
                 self::assertTrue($socket->setOption(SOL_SOCKET, SO_SNDBUF, 8192));
@@ -197,7 +237,7 @@ final class ProtocolTest extends TestCase
                 $body = str_repeat('a', 2 * 1024 * 1024);
                 self::assertFalse($client->send($body, $timeout));
                 self::assertTrue($socket->isClosed());
-                self::assertFalse($client->isConnected());
+                self::assertTrue($client->isClosed());
                 self::assertNotSame(0, $client->getErrCode());
                 self::assertFalse($client->send('next'));
                 self::assertSame(pack('N', strlen($body)), $peer->recvAll(4, 1));
@@ -229,7 +269,7 @@ final class ProtocolTest extends TestCase
 
             // The peer has received A but has not sent its reply yet.
             self::assertNull($client->recv(0.02));
-            self::assertFalse($client->isConnected());
+            self::assertTrue($client->isClosed());
             self::assertNotSame(0, $client->getErrCode());
             self::assertNotSame('', $client->getErrMsg());
             self::assertTrue($client->client()->isClosed());
@@ -241,7 +281,7 @@ final class ProtocolTest extends TestCase
     {
         $this->withPeer(function (Client $client, Socket $peer): void {
             self::assertNull($client->recv(0.02));
-            self::assertFalse($client->isConnected());
+            self::assertTrue($client->isClosed());
             self::assertSame('', $peer->recv(1, 1));
         });
     }
@@ -250,12 +290,34 @@ final class ProtocolTest extends TestCase
     {
         $this->withPeer(function (Client $client, Socket $peer): void {
             $peer->sendAll(Protocol::pack('').Protocol::pack('second').pack('N', 4));
-            self::assertSame('', $client->recv(0));
-            self::assertTrue($client->isConnected());
+            self::assertSame('', $client->recv(null));
+            self::assertFalse($client->isClosed());
             self::assertSame('second', $client->recv(-1));
             self::assertNull($client->recv(0.02));
-            self::assertFalse($client->isConnected());
+            self::assertTrue($client->isClosed());
             self::assertNotSame(0, $client->getErrCode());
+        });
+    }
+
+    public function testEofBeforeHeaderIsNotAMalformedFrame(): void
+    {
+        $this->withPeer(static function (Client $client, Socket $peer): void {
+            $peer->close();
+            self::assertNull($client->recv());
+            self::assertTrue($client->isClosed());
+            self::assertSame(0, $client->getErrCode());
+        });
+    }
+
+    public function testEofImmediatelyAfterNonEmptyHeaderIsAMalformedFrame(): void
+    {
+        $this->withPeer(static function (Client $client, Socket $peer): void {
+            $peer->sendAll(pack('N', 4));
+            $peer->close();
+            self::assertNull($client->recv());
+            self::assertTrue($client->isClosed());
+            self::assertSame(SWOOLE_ERROR_PACKAGE_MALFORMED_DATA, $client->getErrCode());
+            self::assertSame('incomplete package body: expected 4 bytes, received 0', $client->getErrMsg());
         });
     }
 
@@ -266,7 +328,7 @@ final class ProtocolTest extends TestCase
                 $peer->sendAll($data);
                 $peer->close();
                 self::assertNull($client->recv(1));
-                self::assertFalse($client->isConnected());
+                self::assertTrue($client->isClosed());
                 self::assertNotSame(0, $client->getErrCode());
             });
         }
@@ -291,7 +353,7 @@ final class ProtocolTest extends TestCase
                 if (isset($peer) && $peer instanceof Socket && !$peer->isClosed()) {
                     $peer->close();
                 }
-                if (isset($client) && $client->isConnected()) {
+                if (isset($client) && !$client->isClosed()) {
                     $client->close();
                 }
                 $server->close();

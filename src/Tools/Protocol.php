@@ -44,15 +44,21 @@ class Protocol
         return $body;
     }
 
+    /** @internal */
+    public static function assertTimeout(float $timeout): void
+    {
+        if ($timeout !== -1.0 && (!is_finite($timeout) || $timeout <= 0)) {
+            throw new \InvalidArgumentException('socket timeout must be greater than zero or -1');
+        }
+    }
+
     public static function socketReader(
         Socket $socket,
         float $timeout = 3.0,
         int $maxPackageLength = self::MAX_PACKAGE_LENGTH
     ): ?string
     {
-        if ($timeout !== -1.0 && (!is_finite($timeout) || $timeout <= 0)) {
-            throw new \InvalidArgumentException('socket read timeout must be greater than zero or -1');
-        }
+        self::assertTimeout($timeout);
         if ($maxPackageLength <= 0) {
             throw new \InvalidArgumentException('maximum package length must be greater than zero');
         }
@@ -86,10 +92,15 @@ class Protocol
 
         $remainingTimeout = $deadline === null ? -1.0 : $deadline - hrtime(true) / 1_000_000_000;
         // The header has been consumed. A subsequent read cannot restart mid-frame.
-        $data = $deadline !== null && $remainingTimeout <= 0
-            ? false
-            : $socket->recvAll($bodyLength, $remainingTimeout);
-        if ($data === false || $data === '') {
+        if ($deadline !== null && $remainingTimeout <= 0) {
+            $socket->close();
+            $socket->errCode = SWOOLE_ERROR_CO_TIMEDOUT;
+            $socket->errMsg = 'socket read timed out before receiving package body';
+            return null;
+        }
+
+        $data = $socket->recvAll($bodyLength, $remainingTimeout);
+        if ($data === false) {
             $socket->close();
             return null;
         }
@@ -107,6 +118,7 @@ class Protocol
 
     public static function socketWriter(Socket $socket, string $rawData, float $timeout = 3.0): int|false
     {
+        self::assertTimeout($timeout);
         $packet = self::pack($rawData);
         $sent = $socket->sendAll($packet, $timeout);
         // sendAll can return a positive short count on timeout.

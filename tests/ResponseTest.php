@@ -37,9 +37,30 @@ final class ResponseTest extends TestCase
     public function testWebSocketCloseReasonCanBeSet(): void
     {
         $response = new Response();
-        $response->setReason('normal closure');
+        $response->setWebSocketClose(SWOOLE_WEBSOCKET_CLOSE_NORMAL, 'normal closure');
 
         self::assertSame('normal closure', $response->getReason());
+    }
+
+    public function testWebSocketCloseReasonUsesBytesAndUpdatesAtomically(): void
+    {
+        $response = new Response();
+        $reason = str_repeat('关', 41);
+        $response->setWebSocketClose(4000, $reason);
+
+        foreach ([$reason.'a', "\xff"] as $invalid) {
+            try {
+                $response->setWebSocketClose(4001, $invalid);
+                self::fail('Invalid close reason accepted');
+            } catch (InvalidArgumentException $error) {
+                self::assertSame(4000, $response->getCode());
+                self::assertSame($reason, $response->getReason());
+            }
+        }
+
+        $response->setWebSocketClose(4002);
+        self::assertSame('', $response->getReason());
+        self::assertSame(ResponseStatus::OK, $response->getStatus());
     }
 
     public function testWebSocketFlagsDefaultToFinalFrame(): void
@@ -91,7 +112,7 @@ final class ResponseTest extends TestCase
     public function testWebSocketCloseCodeCanBeSet(): void
     {
         $response = new Response();
-        $response->setCode(4000);
+        $response->setWebSocketClose(4000);
 
         self::assertSame(4000, $response->getCode());
     }
@@ -101,7 +122,7 @@ final class ResponseTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('invalid WebSocket close code: 999');
 
-        (new Response())->setCode(999);
+        (new Response())->setWebSocketClose(999);
     }
 
     public function testWebSocketRejectsReservedCloseCode(): void
@@ -109,6 +130,6 @@ final class ResponseTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('invalid WebSocket close code: 1005');
 
-        (new Response())->setCode(1005);
+        (new Response())->setWebSocketClose(1005);
     }
 }

@@ -152,13 +152,12 @@ final class EchoController extends Controller
 
 ## Config
 
-构造 Config 时提供 Socket 类型和 Parser。实际传输方式由调用的分发入口决定，Dispatcher 不再重复校验 Config 的类型。
+构造 `Config` 时只需传入一个 Parser 实例。Parser 引用在构造后固定，切换 Parser 时请新建 Config。传输方式由 `dispatchTcp()`、`dispatchUdp()` 或 `dispatchWebSocket()` 决定。同一个 Dispatcher 可以处理三种传输方式。
 
 ```php
 use EasySwoole\Socket\Config;
-use EasySwoole\Socket\Enum\SocketType;
 
-$config = new Config(SocketType::TCP, new JsonParser());
+$config = new Config(new JsonParser());
 ```
 
 ### 控制器异常
@@ -210,7 +209,7 @@ $config->setOnException(static function (
 
 若请求阶段的回调只记录日志且状态仍为 `OK`，Parser 将收到 `message` 为 `null` 的响应。业务可以设置 `WITHOUT_RESPONSE` 来跳过自动响应。错误码、公开消息和线上格式由业务协议决定。
 
-**接口迁移**　将 `setOnExceptionHandler()` 改为 `setOnException()`，并按上面的顺序调整回调参数。控制器基类已移除空构造函数，子类直接继承它时应移除 `parent::__construct()` 调用。
+**接口迁移**　移除 `SocketType` 参数和 `setParser()` 调用，将 `setOnExceptionHandler()` 改为 `setOnException()`，并按上面的顺序调整回调参数。控制器基类已移除空构造函数，子类直接继承它时应移除 `parent::__construct()` 调用。
 
 ## Response 状态
 
@@ -227,18 +226,16 @@ $config->setOnException(static function (
 $response->setStatus(ResponseStatus::WITHOUT_RESPONSE);
 ```
 
-TCP 重置关闭：
+TCP 统一使用普通关闭，避免强制重置时丢弃待发送的数据。要在自动回包后关闭连接，使用 `RESPONSE_AND_CLOSE`。若已经通过 `responseImmediately()` 回包，可直接要求关闭，避免重复发送。
 
 ```php
-$response->setReset(true);
 $response->setStatus(ResponseStatus::CLOSE);
 ```
 
-WebSocket 关闭参数：
+WebSocket 使用 `setWebSocketClose()` 一次设置关闭码和原因。原因须为有效 UTF-8，最长 123 **字节**，省略时为空字符串。校验失败会抛出 `InvalidArgumentException`，并保留原来的关闭参数。是否关闭仍由 `ResponseStatus` 决定。
 
 ```php
-$response->setCode(SWOOLE_WEBSOCKET_CLOSE_NORMAL);
-$response->setReason('normal closure');
+$response->setWebSocketClose(SWOOLE_WEBSOCKET_CLOSE_NORMAL, 'normal closure');
 $response->setStatus(ResponseStatus::RESPONSE_AND_CLOSE);
 ```
 
@@ -258,14 +255,13 @@ $response->setFlags(
 
 use EasySwoole\Socket\Config;
 use EasySwoole\Socket\Dispatcher;
-use EasySwoole\Socket\Enum\SocketType;
 use Swoole\Server;
 
 $server = new Server('127.0.0.1', 9501);
 $server->set(['worker_num' => 1]);
 
 $dispatcher = new Dispatcher(
-    new Config(SocketType::TCP, new JsonParser())
+    new Config(new JsonParser())
 );
 
 $server->on(
@@ -354,7 +350,7 @@ use Swoole\Coroutine;
 
 Coroutine\run(function (): void {
     $client = new Client(
-        unixSock: '127.0.0.1',
+        address: '127.0.0.1',
         port: 9501,
         timeout: 3.0,
         maxPackageLength: 4 * 1024 * 1024
@@ -388,10 +384,9 @@ Coroutine\run(function (): void {
 客户端与服务端须采用相同的封包规则。`Tools\Client::send()` 和 `Protocol::socketWriter()` 会添加 4 字节长度头，使用协程 Socket 的 `sendAll()` 写入并检查字节数。请直接传入包体，避免重复封包。
 
 - 成功返回包含长度头的完整字节数。写入失败或仅写入部分数据时，返回 `false` 并关闭连接，下一次请求需要重新建立连接。
-- `send(string $rawData, float $timeout = 0)` 的第二个参数为本次写超时秒数。省略或传 `0` 时沿用构造时配置的超时。旧调用请移除 `safeSend` 布尔参数，例如改用 `$client->send($body, timeout: 1.5)`。
+- `send(string $rawData, ?float $timeout = null)` 和 `recv(?float $timeout = null)` 省略超时或传 `null` 时使用构造参数，默认 3 秒。正数指定本次操作的秒数，`-1` 表示无限等待。传 `0`、其他负数或非有限数会抛出 `InvalidArgumentException`。
 - 写入成功只说明本地写入完成。业务上要确认对端已处理请求，需使用请求标识和应用层应答。超时后直接重发可能导致重复处理。
 - `Client::recv()` 成功时返回包体，空包返回空字符串。接收失败时返回 `null` 并关闭连接，即使超时时还没收到包头也一样。请用 `=== null` 判断失败，下一次请求需新建客户端。可在失败后立即读取 `$client->getErrCode()` 和 `$client->getErrMsg()`。
-- `recv()` 和 `recv(0)` 都使用构造时配置的超时，默认 3 秒。正数指定本次接收的秒数，`recv(-1)` 无限等待。
 - 若业务使用结束符或其他自定义协议，请选择相应的 Swoole 配置和 Parser 实现。
 
 ## UDP 服务
@@ -401,12 +396,11 @@ Coroutine\run(function (): void {
 
 use EasySwoole\Socket\Config;
 use EasySwoole\Socket\Dispatcher;
-use EasySwoole\Socket\Enum\SocketType;
 use Swoole\Server;
 
 $server = new Server('127.0.0.1', 9502, SWOOLE_PROCESS, SWOOLE_SOCK_UDP);
 $dispatcher = new Dispatcher(
-    new Config(SocketType::UDP, new JsonParser())
+    new Config(new JsonParser())
 );
 
 $server->on(
@@ -432,13 +426,12 @@ $server->start();
 
 use EasySwoole\Socket\Config;
 use EasySwoole\Socket\Dispatcher;
-use EasySwoole\Socket\Enum\SocketType;
 use Swoole\WebSocket\Frame;
 use Swoole\WebSocket\Server;
 
 $server = new Server('127.0.0.1', 9503);
 $dispatcher = new Dispatcher(
-    new Config(SocketType::WEB_SOCKET, new JsonParser())
+    new Config(new JsonParser())
 );
 
 $server->on(
@@ -480,7 +473,9 @@ $payload = Protocol::socketReader(
 
 `maxPackageLength` 限制接收的包体字节数，Swoole 的 `package_max_length` 还要计入 4 字节长度头。
 
-`socketReader()` 的包头和包体共用一个超时时间，传入 `-1` 表示无限等待。空闲超时返回 `null` 并保留连接。读完包头后收不到预期的非空包体会返回 `null` 并关闭连接。收到不完整的包头、部分包体或超限长度时会关闭连接并抛出异常。
+`socketReader()` 的包头和包体共用一个超时时间，传入 `-1` 表示无限等待。空闲超时返回 `null` 并保留连接。未收到任何包头字节就遇到对端关闭时，返回 `null` 并关闭本地连接。读完包头后，若总时限已耗尽，关闭连接并设置 `SWOOLE_ERROR_CO_TIMEDOUT`。底层读操作超时保留原始 Socket 错误码。
+
+包头声明长度为零时返回空字符串。对端在包头或包体未收全时断开，`socketReader()` 会关闭连接并抛出 `UnexpectedValueException`，包括非零长度的包头后未收到任何包体的情况。`Client::recv()` 将不完整帧转换为 `null`，无底层错误码时设置 `SWOOLE_ERROR_PACKAGE_MALFORMED_DATA`。包体长度超限时，`socketReader()` 关闭连接并抛出 `LengthException`。
 
 ## 协程客户端
 
@@ -489,8 +484,9 @@ $payload = Protocol::socketReader(
 ### 客户端接口变更
 
 - `$client->client()` 现在直接返回 `Swoole\Coroutine\Socket`。原先的 `$client->client()->exportSocket()` 改用 `$client->client()`。通过底层 Socket 读写时需自行处理消息边界。
-- `$client->isConnected()` 表示本地 Socket 尚未关闭，不探测对端。使用 `$client->close()` 主动关闭。关闭后不会自动重连或重发。
-- 无参数 `recv()` 以前等待 0.1 秒。需要维持原超时时间时请显式调用 `recv(0.1)`。
+- 构造函数的命名参数 `unixSock:` 改为 `address:`。
+- 判断本地 Socket 是否仍打开时，将 `$client->isConnected()` 改为 `!$client->isClosed()`。该方法不探测对端。使用 `$client->close()` 主动关闭。关闭后不会自动重连或重发。
+- 移除 `safeSend` 参数。单次指定写超时可用 `$client->send($body, timeout: 1.5)`。原先用 `0` 表示沿用默认超时的调用，请省略该参数或改传 `null`。
 
 ### Unix Socket
 
@@ -519,7 +515,7 @@ use Swoole\Coroutine;
 
 Coroutine\run(function (): void {
     $client = new Client(
-        unixSock: '127.0.0.1',
+        address: '127.0.0.1',
         port: 9501,
         timeout: 3.0,
         maxPackageLength: 4 * 1024 * 1024

@@ -14,32 +14,21 @@ use EasySwoole\Socket\Bean\Caller;
 use EasySwoole\Socket\Bean\Response;
 use EasySwoole\Socket\Client\Tcp;
 use EasySwoole\Socket\Client\Udp;
-use EasySwoole\Socket\Enum\SocketType;
 use Swoole\Server;
 use Throwable;
 
 class Config
 {
-    protected SocketType $type;
-    protected ParserInterface $parser;
-
     /** @var (callable(Throwable, ?Caller, Response, Server, Tcp|Udp, string): void)|null */
     private mixed $onException = null;
 
-    public function __construct(SocketType $type, ParserInterface $parser)
+    public function __construct(private readonly ParserInterface $parser)
     {
-        $this->type = $type;
-        $this->setParser($parser);
     }
 
-    public function getType(): SocketType
+    public function getParser(): ParserInterface
     {
-        return $this->type;
-    }
-
-    public function setType(SocketType $type): void
-    {
-        $this->type = $type;
+        return $this->parser;
     }
 
     /** @return (callable(Throwable, ?Caller, Response, Server, Tcp|Udp, string): void)|null */
@@ -53,15 +42,5 @@ class Config
     {
         $this->onException = $callback;
         return $this;
-    }
-
-    public function getParser(): ParserInterface
-    {
-        return $this->parser;
-    }
-
-    public function setParser(ParserInterface $parser): void
-    {
-        $this->parser = $parser;
     }
 }

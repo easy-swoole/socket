@@ -9,18 +9,19 @@ class Client
     private readonly Socket $socket;
 
     public function __construct(
-        string $unixSock,
+        string $address,
         ?int $port = null,
         private readonly float $timeout = 3.0,
         private readonly int $maxPackageLength = Protocol::MAX_PACKAGE_LENGTH
     ) {
+        Protocol::assertTimeout($timeout);
         if ($maxPackageLength <= 0) {
             throw new \InvalidArgumentException('maximum package length must be greater than zero');
         }
 
         $port ??= 0;
         $this->socket = new Socket($port === 0 ? AF_UNIX : AF_INET, SOCK_STREAM);
-        if (!$this->socket->connect($unixSock, $port, $timeout)) {
+        if (!$this->socket->connect($address, $port, $timeout)) {
             throw new \RuntimeException(sprintf(
                 'connection failed: [%d] %s',
                 $this->socket->errCode,
@@ -39,9 +40,9 @@ class Client
         return $this->maxPackageLength;
     }
 
-    public function isConnected(): bool
+    public function isClosed(): bool
     {
-        return !$this->socket->isClosed();
+        return $this->socket->isClosed();
     }
 
     public function getErrCode(): int
@@ -59,17 +60,17 @@ class Client
         $this->socket->close();
     }
 
-    public function send(string $rawData, float $timeout = 0): int|false
+    public function send(string $rawData, ?float $timeout = null): int|false
     {
-        return Protocol::socketWriter($this->socket, $rawData, $timeout === 0.0 ? $this->timeout : $timeout);
+        return Protocol::socketWriter($this->socket, $rawData, $timeout ?? $this->timeout);
     }
 
-    public function recv(float $timeout = 0): ?string
+    public function recv(?float $timeout = null): ?string
     {
         try {
             $body = Protocol::socketReader(
                 $this->socket,
-                $timeout === 0.0 ? $this->timeout : $timeout,
+                $timeout ?? $this->timeout,
                 $this->maxPackageLength
             );
         } catch (\LengthException $e) {

@@ -34,18 +34,10 @@ class Response
 
     protected ResponseStatus $status = ResponseStatus::OK;
     protected mixed $message = null;
-    /*
-     * 以下参数仅仅ws推送可用
-     */
+
+    // WebSocket 帧与关闭参数
     protected int $opCode = WEBSOCKET_OPCODE_TEXT;
     protected int $flags = SWOOLE_WEBSOCKET_FLAG_FIN;
-
-    /** tcp client 单独参数 */
-    protected bool $reset = false;
-
-    /**
-     * ws client 单独参数
-     */
     protected int $code = SWOOLE_WEBSOCKET_CLOSE_NORMAL;
     protected string $reason = '';
 
@@ -97,28 +89,9 @@ class Response
         $this->flags = $flags;
     }
 
-    public function isReset(): bool
-    {
-        return $this->reset;
-    }
-
-    public function setReset(bool $reset): void
-    {
-        $this->reset = $reset;
-    }
-
     public function getCode(): int
     {
         return $this->code;
-    }
-
-    public function setCode(int $code): void
-    {
-        if ($code < 1000 || $code > 4999 || in_array($code, self::INVALID_WEBSOCKET_CLOSE_CODES, true)) {
-            throw new InvalidArgumentException("invalid WebSocket close code: {$code}");
-        }
-
-        $this->code = $code;
     }
 
     public function getReason(): string
@@ -126,8 +99,18 @@ class Response
         return $this->reason;
     }
 
-    public function setReason(string $reason): void
+    public function setWebSocketClose(int $code, string $reason = ''): void
     {
+        if ($code < 1000 || $code > 4999 || in_array($code, self::INVALID_WEBSOCKET_CLOSE_CODES, true)) {
+            throw new InvalidArgumentException("invalid WebSocket close code: {$code}");
+        }
+
+        // 控制帧最多 125 字节，其中关闭码占 2 字节。
+        if (strlen($reason) > 123 || preg_match('//u', $reason) !== 1) {
+            throw new InvalidArgumentException('WebSocket close reason must be valid UTF-8 and at most 123 bytes');
+        }
+
+        $this->code = $code;
         $this->reason = $reason;
     }
 }

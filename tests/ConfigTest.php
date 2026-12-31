@@ -8,7 +8,6 @@ use EasySwoole\Socket\Bean\Response;
 use EasySwoole\Socket\Client\Tcp;
 use EasySwoole\Socket\Client\Udp;
 use EasySwoole\Socket\Config;
-use EasySwoole\Socket\Enum\SocketType;
 use PHPUnit\Framework\TestCase;
 
 final class ConfigTestParser implements ParserInterface
@@ -30,21 +29,13 @@ final class ConfigTest extends TestCase
     {
         $this->expectException(ArgumentCountError::class);
 
-        new Config(SocketType::TCP);
-    }
-
-    public function testStoresSocketType(): void
-    {
-        $config = new Config(SocketType::TCP, new ConfigTestParser());
-        $config->setType(SocketType::WEB_SOCKET);
-
-        self::assertSame(SocketType::WEB_SOCKET, $config->getType());
+        new Config();
     }
 
     public function testStoresAnyCallbackRepresentationWithoutConversion(): void
     {
         $handler = [self::class, 'callbackHandler'];
-        $config = new Config(SocketType::TCP, new ConfigTestParser());
+        $config = new Config(new ConfigTestParser());
         self::assertSame($config, $config->setOnException($handler));
 
         self::assertSame($handler, $config->getOnException());
@@ -53,7 +44,7 @@ final class ConfigTest extends TestCase
 
     public function testExceptionHandlerDefaultsToNull(): void
     {
-        $config = new Config(SocketType::TCP, new ConfigTestParser());
+        $config = new Config(new ConfigTestParser());
 
         self::assertNull($config->getOnException());
     }
@@ -62,7 +53,7 @@ final class ConfigTest extends TestCase
     {
         $this->expectException(TypeError::class);
 
-        (new Config(SocketType::TCP, new ConfigTestParser()))
+        (new Config(new ConfigTestParser()))
             ->setOnException('function_that_does_not_exist');
     }
 
@@ -73,7 +64,7 @@ final class ConfigTest extends TestCase
     public function testStoresParserInstance(): void
     {
         $parser = new ConfigTestParser();
-        $config = new Config(SocketType::TCP, $parser);
+        $config = new Config($parser);
 
         self::assertSame($parser, $config->getParser());
     }
@@ -82,6 +73,6 @@ final class ConfigTest extends TestCase
     {
         $this->expectException(TypeError::class);
 
-        new Config(SocketType::TCP, ConfigTestParser::class);
+        new Config(ConfigTestParser::class);
     }
 }

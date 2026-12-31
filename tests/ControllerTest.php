@@ -11,7 +11,6 @@ use EasySwoole\Socket\Client\Udp;
 use EasySwoole\Socket\Client\WebSocket;
 use EasySwoole\Socket\Config;
 use EasySwoole\Socket\Dispatcher;
-use EasySwoole\Socket\Enum\SocketType;
 use PHPUnit\Framework\TestCase;
 use Swoole\Server;
 use Swoole\WebSocket\Frame;
@@ -274,7 +273,7 @@ final class ControllerTest extends TestCase
 
     public function testControllerReadsTcpConnectionInformation(): void
     {
-        $this->dispatcher(SocketType::TCP)->dispatchTcp(testServer(), 'request', 31, 6);
+        $this->dispatcher()->dispatchTcp(testServer(), 'request', 31, 6);
 
         self::assertSame([
             'type' => 'tcp',
@@ -285,7 +284,7 @@ final class ControllerTest extends TestCase
 
     public function testControllerReadsUdpConnectionInformation(): void
     {
-        $this->dispatcher(SocketType::UDP)
+        $this->dispatcher()
             ->dispatchUdp(testServer(), 'request', 11, '192.168.1.10', 9701);
 
         self::assertSame([
@@ -304,7 +303,7 @@ final class ControllerTest extends TestCase
         $frame->opcode = WEBSOCKET_OPCODE_BINARY;
         $frame->finish = false;
 
-        $this->dispatcher(SocketType::WEB_SOCKET)
+        $this->dispatcher()
             ->dispatchWebSocket(new ImmediateResponseServer(true), $frame);
 
         self::assertSame([
@@ -421,9 +420,9 @@ final class ControllerTest extends TestCase
         return $controller;
     }
 
-    private function dispatcher(SocketType $type): Dispatcher
+    private function dispatcher(): Dispatcher
     {
-        $config = new Config($type, new ControllerClientParser());
+        $config = new Config(new ControllerClientParser());
 
         return new Dispatcher($config);
     }
