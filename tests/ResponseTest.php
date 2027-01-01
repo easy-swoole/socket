@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 use EasySwoole\Socket\Bean\Response;
 use EasySwoole\Socket\Enum\ResponseStatus;
+use EasySwoole\Socket\Enum\WebSocketOpCode;
 use PHPUnit\Framework\TestCase;
 
 final class ResponseTest extends TestCase
@@ -63,56 +64,49 @@ final class ResponseTest extends TestCase
         self::assertSame(ResponseStatus::OK, $response->getStatus());
     }
 
-    public function testWebSocketFlagsDefaultToFinalFrame(): void
-    {
-        self::assertSame(SWOOLE_WEBSOCKET_FLAG_FIN, (new Response())->getFlags());
-    }
-
-    public function testWebSocketFlagsCanBeSet(): void
+    public function testWebSocketDefaultsToCompleteTextMessage(): void
     {
         $response = new Response();
-        $flags = SWOOLE_WEBSOCKET_FLAG_FIN | SWOOLE_WEBSOCKET_FLAG_COMPRESS;
-        $response->setFlags($flags);
-
-        self::assertSame($flags, $response->getFlags());
+        self::assertSame(WebSocketOpCode::TEXT, $response->getOpCode());
+        self::assertTrue($response->isFinish());
     }
 
-    public function testWebSocketOpCodeCanBeSet(): void
+    public function testWebSocketFrameUpdatesOpCodeAndFinishTogether(): void
     {
         $response = new Response();
-        $response->setOpCode(WEBSOCKET_OPCODE_BINARY);
+        $response->setWebSocketFrame(WebSocketOpCode::BINARY, false);
+        self::assertSame(WebSocketOpCode::BINARY, $response->getOpCode());
+        self::assertFalse($response->isFinish());
 
-        self::assertSame(WEBSOCKET_OPCODE_BINARY, $response->getOpCode());
+        $response->setWebSocketFrame(WebSocketOpCode::CONTINUATION);
+        self::assertSame(WebSocketOpCode::CONTINUATION, $response->getOpCode());
+        self::assertTrue($response->isFinish());
     }
 
-    public function testWebSocketRejectsInvalidOpCode(): void
+    public function testWebSocketRejectsFragmentedControlFramesWithoutChangingFrame(): void
     {
-        $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('invalid WebSocket opcode: 3');
-
-        (new Response())->setOpCode(3);
+        $response = new Response();
+        foreach ([WebSocketOpCode::PING, WebSocketOpCode::PONG] as $opCode) {
+            try {
+                $response->setWebSocketFrame($opCode, false);
+                self::fail('Fragmented control frame accepted');
+            } catch (InvalidArgumentException $error) {
+                self::assertSame(WebSocketOpCode::TEXT, $response->getOpCode());
+                self::assertTrue($response->isFinish());
+            }
+        }
     }
 
     public function testWebSocketCloseCannotBeSentAsData(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        (new Response())->setOpCode(WEBSOCKET_OPCODE_CLOSE);
+        (new Response())->setWebSocketFrame(WebSocketOpCode::CLOSE);
     }
 
-    public function testWebSocketFlagsCanBeEmptyForFragmentedFrame(): void
-    {
-        $response = new Response();
-        $response->setFlags(0);
-
-        self::assertSame(0, $response->getFlags());
-    }
-
-    public function testWebSocketRejectsUnsupportedFlags(): void
+    public function testWebSocketRejectsClientOnlyCloseCode(): void
     {
         $this->expectException(InvalidArgumentException::class);
-        $this->expectExceptionMessage('invalid WebSocket flags: 64');
-
-        (new Response())->setFlags(64);
+        (new Response())->setWebSocketClose(1010);
     }
 
     public function testWebSocketCloseCodeCanBeSet(): void

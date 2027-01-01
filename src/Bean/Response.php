@@ -10,33 +10,19 @@ namespace EasySwoole\Socket\Bean;
 
 
 use EasySwoole\Socket\Enum\ResponseStatus;
+use EasySwoole\Socket\Enum\WebSocketOpCode;
 use InvalidArgumentException;
 
 class Response
 {
-    private const WEBSOCKET_OP_CODES = [
-        WEBSOCKET_OPCODE_CONTINUATION,
-        WEBSOCKET_OPCODE_TEXT,
-        WEBSOCKET_OPCODE_BINARY,
-        WEBSOCKET_OPCODE_PING,
-        WEBSOCKET_OPCODE_PONG,
-    ];
-
-    private const WEBSOCKET_FLAGS_MASK = SWOOLE_WEBSOCKET_FLAG_FIN
-        | SWOOLE_WEBSOCKET_FLAG_COMPRESS
-        | SWOOLE_WEBSOCKET_FLAG_RSV1
-        | SWOOLE_WEBSOCKET_FLAG_RSV2
-        | SWOOLE_WEBSOCKET_FLAG_RSV3
-        | SWOOLE_WEBSOCKET_FLAG_MASK;
-
-    private const INVALID_WEBSOCKET_CLOSE_CODES = [1004, 1005, 1006, 1015];
+    private const INVALID_WEBSOCKET_CLOSE_CODES = [1004, 1005, 1006, 1010, 1015];
 
     protected ResponseStatus $status = ResponseStatus::OK;
     protected mixed $message = null;
 
     // WebSocket 帧与关闭参数
-    protected int $opCode = WEBSOCKET_OPCODE_TEXT;
-    protected int $flags = SWOOLE_WEBSOCKET_FLAG_FIN;
+    protected WebSocketOpCode $opCode = WebSocketOpCode::TEXT;
+    protected bool $finish = true;
     protected int $code = SWOOLE_WEBSOCKET_CLOSE_NORMAL;
     protected string $reason = '';
 
@@ -60,32 +46,27 @@ class Response
         $this->message = $message;
     }
 
-    public function getOpCode(): int
+    public function getOpCode(): WebSocketOpCode
     {
         return $this->opCode;
     }
 
-    public function setOpCode(int $opCode): void
+    public function isFinish(): bool
     {
-        if (!in_array($opCode, self::WEBSOCKET_OP_CODES, true)) {
-            throw new InvalidArgumentException("invalid WebSocket opcode: {$opCode}");
+        return $this->finish;
+    }
+
+    public function setWebSocketFrame(WebSocketOpCode $opCode, bool $finish = true): void
+    {
+        if ($opCode === WebSocketOpCode::CLOSE) {
+            throw new InvalidArgumentException('Use ResponseStatus::CLOSE or RESPONSE_AND_CLOSE to close a WebSocket');
+        }
+        if (!$finish && $opCode->isControl()) {
+            throw new InvalidArgumentException('WebSocket control frames require FIN');
         }
 
         $this->opCode = $opCode;
-    }
-
-    public function getFlags(): int
-    {
-        return $this->flags;
-    }
-
-    public function setFlags(int $flags): void
-    {
-        if ($flags < 0 || ($flags & ~self::WEBSOCKET_FLAGS_MASK) !== 0) {
-            throw new InvalidArgumentException("invalid WebSocket flags: {$flags}");
-        }
-
-        $this->flags = $flags;
+        $this->finish = $finish;
     }
 
     public function getCode(): int

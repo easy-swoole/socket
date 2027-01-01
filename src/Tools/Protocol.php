@@ -27,21 +27,22 @@ class Protocol
 
     public static function unpack(string $data): string
     {
-        if (strlen($data) < self::HEADER_LENGTH) {
+        $length = strlen($data);
+        if ($length < self::HEADER_LENGTH) {
             throw new \InvalidArgumentException('package data must contain a 4-byte header');
         }
 
-        $bodyLength = self::packDataLength(substr($data, 0, self::HEADER_LENGTH));
-        $body = substr($data, self::HEADER_LENGTH);
-        if (strlen($body) !== $bodyLength) {
+        $expected = unpack('N', $data)[1];
+        $actual = $length - self::HEADER_LENGTH;
+        if ($actual !== $expected) {
             throw new \LengthException(sprintf(
                 'package body length %d does not match declared length %d',
-                strlen($body),
-                $bodyLength
+                $actual,
+                $expected
             ));
         }
 
-        return $body;
+        return substr($data, self::HEADER_LENGTH);
     }
 
     /** @internal */

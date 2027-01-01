@@ -65,7 +65,7 @@ final class JsonParser implements ParserInterface
 
 同一 Dispatcher 会复用 Config 中的 Parser 实例。每次解码时请创建独立的 `Caller`，避免并发请求覆盖彼此的业务数据。`controllerClass`、`action` 和 `args` 是可写的公共属性，可以在构造时传入，也可以分步赋值。
 
-连接信息由 Dispatcher 单独传入，控制器通过 `$this->client()` 访问。连接属性只读。`WebSocket` 继承自 `Tcp`，区分传输方式时先判断 `instanceof WebSocket`。接收帧的 `isFinish()` 根据 `flags` 中的 FIN 位判断。
+连接信息由 Dispatcher 单独传入，控制器通过 `$this->client()` 访问。连接属性只读。`WebSocket` 继承自 `Tcp`，区分传输方式时先判断 `instanceof WebSocket`。接收帧的 `opCode` 是 `WebSocketOpCode` 枚举，`flags` 保留 Swoole 原始标志，`isFinish()` 根据 FIN 位判断。
 
 ## Controller
 
@@ -124,7 +124,7 @@ final class EchoController extends Controller
                 'type' => 'websocket',
                 'fd' => $client->fd,
                 'data' => $client->data,
-                'opcode' => $client->opCode,
+                'opcode' => $client->opCode->value,
                 'flags' => $client->flags,
                 'finish' => $client->isFinish(),
             ];
@@ -150,7 +150,7 @@ final class EchoController extends Controller
 
 `responseImmediately()` 发送原始字节，不经过 Parser。使用下面的 TCP 长度协议时，应传入已经封包的字节串，例如 `$this->responseImmediately(Protocol::pack($body))`。需要统一编码时，可设置 `Response` 交给 Dispatcher 自动发送。
 
-`responseImmediately()` 直接返回 Swoole `send()`、`sendto()` 或 `push()` 的布尔结果。它不检查连接是否存在，也不会改变响应状态。只需立即回包时，业务应设置 `WITHOUT_RESPONSE`，以免随后再自动响应。WebSocket 的立即回包和自动响应都使用发送时 `Response` 上的 opcode 和 flags。
+`responseImmediately()` 直接返回 Swoole `send()`、`sendto()` 或 `push()` 的布尔结果。它不检查连接是否存在，也不会改变响应状态。只需立即回包时，业务应设置 `WITHOUT_RESPONSE`，以免随后再自动响应。WebSocket 的立即回包和自动响应都使用发送时 `Response` 上的帧类型和 FIN 设置。
 
 ## Config
 
@@ -244,16 +244,36 @@ $response->setWebSocketClose(SWOOLE_WEBSOCKET_CLOSE_NORMAL, 'normal closure');
 $response->setStatus(ResponseStatus::RESPONSE_AND_CLOSE);
 ```
 
-仅通过 `ResponseStatus::CLOSE` 或 `RESPONSE_AND_CLOSE` 关闭 WebSocket。`setOpCode()` 拒绝 `WEBSOCKET_OPCODE_CLOSE`，避免重复发送关闭帧。Ping 和 Pong 需要设置 FIN，载荷最多 125 字节。自动响应按 Parser 编码后的字节数检查，立即回包按传入的原始字节数检查。违反这些约束会抛出 `InvalidArgumentException`。
+服务端不能使用客户端专用关闭码 `1010`。`WebSocketOpCode::CLOSE` 用于识别收到的关闭帧。发送端通过 `ResponseStatus::CLOSE` 或 `RESPONSE_AND_CLOSE` 关闭连接，直接设置 CLOSE 帧会抛出 `InvalidArgumentException`。
 
-发送二进制消息时可设置 opcode 和 flags。
+### WebSocket 帧
+
+`setWebSocketFrame(WebSocketOpCode $opCode, bool $finish = true)` 同时设置帧类型和 FIN。默认发送完整文本消息。每次省略 `$finish` 都会将 FIN 设为 true。
 
 ```php
-$response->setOpCode(WEBSOCKET_OPCODE_BINARY);
-$response->setFlags(
-    SWOOLE_WEBSOCKET_FLAG_FIN | SWOOLE_WEBSOCKET_FLAG_COMPRESS
-);
+use EasySwoole\Socket\Enum\WebSocketOpCode;
+
+// 完整二进制消息
+$response->setWebSocketFrame(WebSocketOpCode::BINARY);
 ```
+
+控制器可以立即发送首个分片，再由 Parser 编码并自动发送最后一个分片。下面假设 Parser 原样返回 `message` 中的字节。
+
+```php
+$this->response()->setWebSocketFrame(WebSocketOpCode::BINARY, false);
+if (!$this->responseImmediately($first)) {
+    $this->response()->setStatus(ResponseStatus::CLOSE);
+    return;
+}
+$this->response()->setWebSocketFrame(WebSocketOpCode::CONTINUATION);
+$this->response()->setMessage($last);
+```
+
+业务负责同一连接上的分片顺序。Dispatcher 在调用请求阶段的全局异常回调前会保留帧设置。尚未发送分片时，回调可以用 `setWebSocketFrame(WebSocketOpCode::TEXT)` 设置完整文本帧，再写入错误消息并设置 `ResponseStatus::OK` 或 `ResponseStatus::RESPONSE_AND_CLOSE`。已经发出首个分片且无法完成消息时，可调用 `setWebSocketClose(1011, 'server error')` 并设置 `ResponseStatus::CLOSE`，避免在分片中插入另一条数据消息。
+
+`PING` 和 `PONG` 必须设置 FIN，载荷最多 125 字节。自动响应按 Parser 编码后的字节数检查，立即回包按传入的原始字节数检查。违反约束会抛出 `InvalidArgumentException`。压缩通过 Swoole 服务端的 `websocket_compression` 配置与客户端协商。
+
+**接口迁移**　原 `setOpCode()` 和 `setFlags()` 合并为 `setWebSocketFrame()`，读取 FIN 使用 `isFinish()` 代替 `getFlags()`。`Response::getOpCode()` 和 `WebSocket::$opCode` 均返回 `WebSocketOpCode`，需要整数时读取枚举的 `value` 属性。
 
 ## TCP 服务
 
@@ -539,4 +559,4 @@ composer install
 composer test
 ```
 
-测试覆盖 TCP、UDP、WebSocket 请求分发与异常处理，以及本机 TCP 和 Unix Socket 的完整读写、短写、超时断开和包体长度边界。
+测试覆盖 TCP、UDP、WebSocket 请求分发与异常处理，以及本机 TCP 和 Unix Socket 的完整读写、短写、超时断开和包体长度边界。WebSocket 集成测试使用本机临时端口验证分片合并、异常回包和关闭帧。

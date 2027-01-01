@@ -19,15 +19,13 @@ final class Sender
     {
         if ($client instanceof WebSocket) {
             $opCode = $response->getOpCode();
-            $flags = $response->getFlags();
-            if ($opCode === WEBSOCKET_OPCODE_PING || $opCode === WEBSOCKET_OPCODE_PONG) {
-                if (strlen($data) > 125 || ($flags & SWOOLE_WEBSOCKET_FLAG_FIN) === 0) {
-                    throw new InvalidArgumentException('WebSocket Ping and Pong require FIN and at most 125 bytes');
-                }
+            if ($opCode->isControl() && strlen($data) > 125) {
+                throw new InvalidArgumentException('WebSocket control frame payload exceeds 125 bytes');
             }
 
+            $flags = $response->isFinish() ? SWOOLE_WEBSOCKET_FLAG_FIN : 0;
             /** @var WebSocketServer $server */
-            return $server->push($client->fd, $data, $opCode, $flags);
+            return $server->push($client->fd, $data, $opCode->value, $flags);
         }
 
         if ($client instanceof Tcp) {

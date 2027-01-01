@@ -47,6 +47,14 @@ final class ProtocolTest extends TestCase
         self::assertSame('', Protocol::unpack(Protocol::pack('')));
     }
 
+    public function testUnpackRejectsTrailingBytesAfterDeclaredBody(): void
+    {
+        $this->expectException(LengthException::class);
+        $this->expectExceptionMessage('package body length 5 does not match declared length 1');
+
+        Protocol::unpack(Protocol::pack("\xff").Protocol::pack(''));
+    }
+
     public function testSocketReaderRejectsInvalidMaximumLength(): void
     {
         $this->expectException(InvalidArgumentException::class);

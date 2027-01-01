@@ -12,6 +12,7 @@ use EasySwoole\Socket\Client\WebSocket;
 use EasySwoole\Socket\Config;
 use EasySwoole\Socket\Dispatcher;
 use EasySwoole\Socket\Enum\ResponseStatus;
+use EasySwoole\Socket\Enum\WebSocketOpCode;
 use EasySwoole\Socket\Exception\InvalidController;
 use PHPUnit\Framework\TestCase;
 use Swoole\Server;
@@ -48,8 +49,7 @@ final class DispatcherTestController extends Controller
     public function webSocketFrame(): void
     {
         $args = $this->caller()->args;
-        $this->response()->setOpCode($args['opCode']);
-        $this->response()->setFlags($args['flags']);
+        $this->response()->setWebSocketFrame($args['opCode'], $args['finish']);
         if ($args['immediate']) {
             $this->response()->setStatus(ResponseStatus::WITHOUT_RESPONSE);
             $this->responseImmediately($args['payload']);
@@ -62,8 +62,7 @@ final class DispatcherTestController extends Controller
         $response->setMessage(['secret' => 'private business data']);
         $response->setStatus(ResponseStatus::WITHOUT_RESPONSE);
         $response->setWebSocketClose(4001, 'disconnect');
-        $response->setOpCode(WEBSOCKET_OPCODE_BINARY);
-        $response->setFlags(0);
+        $response->setWebSocketFrame(WebSocketOpCode::BINARY, false);
         throw $this->caller()->args['error'];
     }
 }
@@ -516,8 +515,10 @@ final class DispatcherTest extends TestCase
             Throwable $e, ?Caller $request, Response $response, Server $server, Tcp|Udp $client
         ) use (&$calls) {
             $calls[] = [$e, $request->action, $client->fd, $response->getMessage(),
-                $response->getStatus(), $response->getCode(), $response->getReason()];
+                $response->getStatus(), $response->getCode(), $response->getReason(),
+                $response->getOpCode(), $response->isFinish()];
             $response->setStatus(ResponseStatus::RESPONSE_AND_CLOSE);
+            $response->setWebSocketFrame(WebSocketOpCode::TEXT);
             $response->setMessage('request failed');
         });
         $frame = new Frame();
@@ -527,8 +528,10 @@ final class DispatcherTest extends TestCase
         (new Dispatcher($config))->dispatchWebSocket($server, $frame);
 
         self::assertSame([[$parser->actionError, 'fail', 17, null,
-            ResponseStatus::WITHOUT_RESPONSE, 4001, 'disconnect']], $calls);
-        self::assertSame([[17, 'RESPONSE_AND_CLOSE|request failed', WEBSOCKET_OPCODE_BINARY, 0]], $server->pushed);
+            ResponseStatus::WITHOUT_RESPONSE, 4001, 'disconnect', WebSocketOpCode::BINARY, false]], $calls);
+        self::assertSame([
+            [17, 'RESPONSE_AND_CLOSE|request failed', WEBSOCKET_OPCODE_TEXT, SWOOLE_WEBSOCKET_FLAG_FIN],
+        ], $server->pushed);
         self::assertSame([[17, 4001, 'disconnect']], $server->disconnected);
     }
 
@@ -691,29 +694,28 @@ final class DispatcherTest extends TestCase
         self::assertInstanceOf(WebSocket::class, $parser->decodedClient);
         self::assertSame(15, $parser->decodedClient->fd);
         self::assertSame('message', $parser->decodedClient->data);
-        self::assertSame(WEBSOCKET_OPCODE_TEXT, $parser->decodedClient->opCode);
+        self::assertSame(WebSocketOpCode::TEXT, $parser->decodedClient->opCode);
         self::assertTrue($parser->decodedClient->isFinish());
         self::assertSame($parser->decodedClient, $parser->encodedClient);
     }
 
     public static function webSocketFrames(): iterable
     {
-        $fin = SWOOLE_WEBSOCKET_FLAG_FIN;
-        yield 'binary fragment' => [WEBSOCKET_OPCODE_BINARY, 0, "\xff\xaa", true];
-        foreach ([WEBSOCKET_OPCODE_PING, WEBSOCKET_OPCODE_PONG] as $opCode) {
-            yield "control {$opCode} at limit" => [$opCode, $fin, str_repeat('a', 125), true];
-            yield "control {$opCode} oversized" => [$opCode, $fin, str_repeat('关', 42), false];
-            yield "control {$opCode} fragmented" => [$opCode, 0, '', false];
+        yield 'binary fragment' => [WebSocketOpCode::BINARY, false, "\xff\xaa", true];
+        yield 'last fragment' => [WebSocketOpCode::CONTINUATION, true, 'end', true];
+        foreach ([WebSocketOpCode::PING, WebSocketOpCode::PONG] as $opCode) {
+            yield "{$opCode->name} at limit" => [$opCode, true, str_repeat('a', 125), true];
+            yield "{$opCode->name} oversized" => [$opCode, true, str_repeat('关', 42), false];
         }
     }
 
     #[\PHPUnit\Framework\Attributes\DataProvider('webSocketFrames')]
     public function testImmediateAndEncodedFramesUseSameWebSocketRules(
-        int $opCode, int $flags, string $payload, bool $valid
+        WebSocketOpCode $opCode, bool $finish, string $payload, bool $valid
     ): void {
         foreach ([true, false] as $immediate) {
             $caller = new Caller(DispatcherTestController::class, 'webSocketFrame', compact(
-                'opCode', 'flags', 'payload', 'immediate'
+                'opCode', 'finish', 'payload', 'immediate'
             ));
             $parser = $this->createMock(ParserInterface::class);
             $parser->method('decode')->willReturn($caller);
@@ -725,7 +727,8 @@ final class DispatcherTest extends TestCase
             try {
                 $this->transportDispatcher($parser)->dispatchWebSocket($server, $frame);
                 self::assertTrue($valid);
-                self::assertSame([[42, $payload, $opCode, $flags]], $server->pushed);
+                $flags = $finish ? SWOOLE_WEBSOCKET_FLAG_FIN : 0;
+                self::assertSame([[42, $payload, $opCode->value, $flags]], $server->pushed);
             } catch (InvalidArgumentException $e) {
                 self::assertFalse($valid);
                 self::assertSame([], $server->pushed);

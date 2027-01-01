@@ -8,19 +8,20 @@
 
 namespace EasySwoole\Socket\Client;
 
+use EasySwoole\Socket\Enum\WebSocketOpCode;
 use Swoole\WebSocket\Frame;
 
 class WebSocket extends Tcp
 {
     public readonly string $data;
-    public readonly int $opCode;
+    public readonly WebSocketOpCode $opCode;
     public readonly int $flags;
 
     public function __construct(Frame $frame)
     {
         parent::__construct($frame->fd);
         $this->data = $frame->data;
-        $this->opCode = $frame->opcode;
+        $this->opCode = WebSocketOpCode::from($frame->opcode);
         $this->flags = $frame->flags;
     }
 

@@ -11,6 +11,7 @@ use EasySwoole\Socket\Client\Udp;
 use EasySwoole\Socket\Client\WebSocket;
 use EasySwoole\Socket\Config;
 use EasySwoole\Socket\Dispatcher;
+use EasySwoole\Socket\Enum\WebSocketOpCode;
 use PHPUnit\Framework\TestCase;
 use Swoole\Server;
 use Swoole\WebSocket\Frame;
@@ -306,7 +307,7 @@ final class ControllerTest extends TestCase
             'type' => 'websocket',
             'fd' => 32,
             'data' => 'frame-data',
-            'opcode' => WEBSOCKET_OPCODE_BINARY,
+            'opcode' => WebSocketOpCode::BINARY,
             'finish' => false,
         ], ClientInspectionController::$connection);
     }

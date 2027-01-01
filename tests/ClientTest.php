@@ -5,6 +5,7 @@ declare(strict_types=1);
 use EasySwoole\Socket\Client\Tcp;
 use EasySwoole\Socket\Client\Udp;
 use EasySwoole\Socket\Client\WebSocket;
+use EasySwoole\Socket\Enum\WebSocketOpCode;
 use PHPUnit\Framework\TestCase;
 use Swoole\WebSocket\Frame;
 
@@ -47,10 +48,26 @@ final class ClientTest extends TestCase
         self::assertSame(12, $client->fd);
         self::assertNull($client->reactorId);
         self::assertSame('message', $client->data);
-        self::assertSame(WEBSOCKET_OPCODE_BINARY, $client->opCode);
+        self::assertSame(WebSocketOpCode::BINARY, $client->opCode);
         self::assertSame(SWOOLE_WEBSOCKET_FLAG_FIN | SWOOLE_WEBSOCKET_FLAG_COMPRESS, $client->flags);
         self::assertTrue($client->isFinish());
         self::assertFalse((new WebSocket($frame))->isFinish());
+    }
+
+    public function testWebSocketMapsSwooleOpCodesIncludingClose(): void
+    {
+        $frame = new Frame();
+        foreach ([
+            WEBSOCKET_OPCODE_CONTINUATION => WebSocketOpCode::CONTINUATION,
+            WEBSOCKET_OPCODE_TEXT => WebSocketOpCode::TEXT,
+            WEBSOCKET_OPCODE_BINARY => WebSocketOpCode::BINARY,
+            WEBSOCKET_OPCODE_CLOSE => WebSocketOpCode::CLOSE,
+            WEBSOCKET_OPCODE_PING => WebSocketOpCode::PING,
+            WEBSOCKET_OPCODE_PONG => WebSocketOpCode::PONG,
+        ] as $value => $opCode) {
+            $frame->opcode = $value;
+            self::assertSame($opCode, (new WebSocket($frame))->opCode);
+        }
     }
 
     public function testWebSocketFlagsAreReadOnly(): void
