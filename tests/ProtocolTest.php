@@ -9,6 +9,24 @@ use Swoole\Coroutine\Socket;
 
 final class ProtocolTest extends TestCase
 {
+    public function testServerSettingsIncludeHeaderInPacketLimit(): void
+    {
+        self::assertSame(Protocol::MAX_PACKAGE_LENGTH + 4, Protocol::serverSettings()['package_max_length']);
+        self::assertSame([
+            'open_length_check' => true,
+            'package_length_type' => 'N',
+            'package_length_offset' => 0,
+            'package_body_offset' => 4,
+            'package_max_length' => 68,
+        ], Protocol::serverSettings(64));
+    }
+
+    public function testServerSettingsRejectInvalidMaximumLength(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        Protocol::serverSettings(0);
+    }
+
     public function testPackAndUnpackRoundTrip(): void
     {
         $payload = 'payload';
@@ -45,6 +63,25 @@ final class ProtocolTest extends TestCase
     public function testUnpackAcceptsEmptyBody(): void
     {
         self::assertSame('', Protocol::unpack(Protocol::pack('')));
+    }
+
+    public function testUnpackLimitsOnlyTheBodyWhenMaximumIsSpecified(): void
+    {
+        $body = str_repeat('x', 64);
+        self::assertSame($body, Protocol::unpack(Protocol::pack($body), maxPackageLength: 64));
+        self::assertSame('', Protocol::unpack(Protocol::pack(''), 64));
+        $large = str_repeat('a', Protocol::MAX_PACKAGE_LENGTH + 1);
+        self::assertSame($large, Protocol::unpack(Protocol::pack($large)));
+
+        $this->expectException(LengthException::class);
+        $this->expectExceptionMessage('package length 65 exceeds the configured maximum of 64 bytes');
+        Protocol::unpack(Protocol::pack($body.'x'), 64);
+    }
+
+    public function testUnpackRejectsInvalidMaximumLength(): void
+    {
+        $this->expectException(InvalidArgumentException::class);
+        Protocol::unpack(Protocol::pack(''), -1);
     }
 
     public function testUnpackRejectsTrailingBytesAfterDeclaredBody(): void
@@ -305,6 +342,23 @@ final class ProtocolTest extends TestCase
             self::assertTrue($client->isClosed());
             self::assertNotSame(0, $client->getErrCode());
         });
+    }
+
+    public function testPartialReadTimeoutPreservesSocketErrorAndFrameDetails(): void
+    {
+        foreach ([
+            ["\0\0", 'incomplete package header'],
+            [pack('N', 5).'xy', 'incomplete package body: expected 5 bytes, received 2'],
+        ] as [$data, $detail]) {
+            $this->withPeer(static function (Client $client, Socket $peer) use ($data, $detail): void {
+                $peer->sendAll($data);
+                self::assertNull($client->recv(0.02));
+                self::assertTrue($client->isClosed());
+                self::assertNotSame(0, $client->getErrCode());
+                self::assertNotSame(SWOOLE_ERROR_PACKAGE_MALFORMED_DATA, $client->getErrCode());
+                self::assertSame(swoole_strerror($client->getErrCode())." ({$detail})", $client->getErrMsg());
+            });
+        }
     }
 
     public function testEofBeforeHeaderIsNotAMalformedFrame(): void

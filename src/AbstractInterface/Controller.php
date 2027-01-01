@@ -108,7 +108,7 @@ abstract class Controller
 
     final public function __hook(): void
     {
-        $action = $this->caller->getAction();
+        $action = $this->caller->action;
         try {
             $this->__executeAction($action);
         } catch (\Throwable $error) {

@@ -16,9 +16,4 @@ class Caller
         public array $args = []
     ) {
     }
-
-    public function getAction(): ?string
-    {
-        return $this->action;
-    }
 }

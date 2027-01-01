@@ -15,9 +15,7 @@ class Client
         private readonly int $maxPackageLength = Protocol::MAX_PACKAGE_LENGTH
     ) {
         Protocol::assertTimeout($timeout);
-        if ($maxPackageLength <= 0) {
-            throw new \InvalidArgumentException('maximum package length must be greater than zero');
-        }
+        Protocol::assertMaxPackageLength($maxPackageLength);
 
         $port ??= 0;
         $this->socket = new Socket($port === 0 ? AF_UNIX : AF_INET, SOCK_STREAM);
@@ -78,8 +76,12 @@ class Client
             $this->socket->errMsg = $e->getMessage();
             return null;
         } catch (\UnexpectedValueException $e) {
-            $this->socket->errCode = $this->socket->errCode ?: SWOOLE_ERROR_PACKAGE_MALFORMED_DATA;
-            $this->socket->errMsg = $e->getMessage();
+            if ($this->socket->errCode === 0) {
+                $this->socket->errCode = SWOOLE_ERROR_PACKAGE_MALFORMED_DATA;
+                $this->socket->errMsg = $e->getMessage();
+            } else {
+                $this->socket->errMsg .= ' ('.$e->getMessage().')';
+            }
             return null;
         }
 

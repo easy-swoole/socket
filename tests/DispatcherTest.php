@@ -699,6 +699,27 @@ final class DispatcherTest extends TestCase
         self::assertSame($parser->decodedClient, $parser->encodedClient);
     }
 
+    public function testWebSocketOnlySkipsCloseAmongControlFrames(): void
+    {
+        $server = new RecordingServer();
+        $frame = new Frame();
+        $frame->fd = 12;
+        foreach ([WebSocketOpCode::CLOSE, WebSocketOpCode::PING, WebSocketOpCode::PONG] as $opCode) {
+            $parser = new CapturingParser();
+            $frame->opcode = $opCode->value;
+            $this->transportDispatcher($parser)->dispatchWebSocket($server, $frame);
+            if ($opCode === WebSocketOpCode::CLOSE) {
+                self::assertNull($parser->decodedClient);
+                self::assertNull($parser->encodedClient);
+            } else {
+                self::assertSame($opCode, $parser->decodedClient->opCode);
+                self::assertSame($parser->decodedClient, $parser->encodedClient);
+            }
+        }
+        self::assertSame([], $server->pushed);
+        self::assertSame([], $server->disconnected);
+    }
+
     public static function webSocketFrames(): iterable
     {
         yield 'binary fragment' => [WebSocketOpCode::BINARY, false, "\xff\xaa", true];

@@ -15,6 +15,7 @@ use EasySwoole\Socket\Bean\Response;
 use EasySwoole\Socket\Client\Tcp;
 use EasySwoole\Socket\Client\Udp;
 use EasySwoole\Socket\Client\WebSocket;
+use EasySwoole\Socket\Enum\WebSocketOpCode;
 use EasySwoole\Socket\Exception\InvalidController;
 use EasySwoole\Socket\Internal\Sender;
 use Swoole\Server;
@@ -48,6 +49,11 @@ class Dispatcher
 
     public function dispatchWebSocket(WebSocketServer $server, Frame $frame): void
     {
+        // 客户端发起的关闭握手由 Swoole 应答。
+        if ($frame->opcode === WebSocketOpCode::CLOSE->value) {
+            return;
+        }
+
         $this->dispatchClient($server, $frame->data, new WebSocket($frame));
     }
 

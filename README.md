@@ -214,7 +214,7 @@ $config->setOnException(static function (
 **接口迁移**　移除 `SocketType` 参数和 `setParser()` 调用，将 `setOnExceptionHandler()` 改为 `setOnException()`，并按上面的顺序调整回调参数。控制器基类已移除空构造函数，子类直接继承它时应移除 `parent::__construct()` 调用。
 
 - 控制器中的 `$this->caller()->getClient()` 改为 `$this->client()`。全局异常回调直接使用第五个参数 `$client`。原有名为 `client` 的 action 需要改名。
-- 业务参数通过 `$this->caller()->args` 读取。连接字段改用只读属性，例如 `$client->fd`。移除绑定或修改连接的 setter 调用。
+- `Caller` 统一使用公开属性。将 `$caller->getAction()` 改为 `$caller->action`，通过 `$caller->controllerClass` 和 `$caller->args` 读取控制器类名和业务参数。连接字段改用只读属性，例如 `$client->fd`。移除绑定或修改连接的 setter 调用。
 
 ## Response 状态
 
@@ -305,67 +305,53 @@ $server->start();
 
 TCP 是字节流协议，本身没有消息边界。一次 `receive` 可能只包含半个业务包，也可能同时包含多个业务包。项目不会替业务协议自动决定如何拆包，服务端必须根据实际协议选择固定长度、结束符或长度字段等方案。
 
-例如，可以使用“4 字节网络字节序长度头 + 包体”的规则：
-
-```php
-$server->set([
-    'worker_num' => 1,
-    'open_length_check' => true,
-    'package_length_type' => 'N',
-    'package_length_offset' => 0,
-    'package_body_offset' => 4,
-    'package_max_length' => 4 * 1024 * 1024 + 4, // 4 MiB 包体加上长度头
-]);
-```
-
-各配置项含义：
-
-- `open_length_check`：启用长度协议拆包。
-- `package_length_type`：使用 `N` 读取 4 字节网络字节序无符号整数。
-- `package_length_offset`：长度字段从数据第 0 字节开始。
-- `package_body_offset`：包体从第 4 字节开始。
-- `package_max_length`：限制完整包的最大长度，防止异常长度占用过多内存。
-
-该配置与项目的 `Protocol` 工具保持一致：
+使用 `Tools\Client` 时，在上面的 TCP 服务示例中用以下配置替换 `$server->set(...)`，将 `new JsonParser()` 换为 `new PacketParser()`。`Protocol::serverSettings()` 启用 Swoole 长度检查，使用 4 字节网络字节序无符号整数表示包体字节数。
 
 ```php
 use EasySwoole\Socket\Tools\Protocol;
 
-$packet = Protocol::pack('payload');
-$payload = Protocol::unpack($packet);
+$server->set([
+    'worker_num' => 1,
+    ...Protocol::serverSettings(PacketParser::MAX_BODY_LENGTH),
+]);
 ```
 
-启用上述服务端配置后，传入 Parser 的 TCP 原始数据包含 4 字节长度头。Parser 应先解包，再解析业务数据：
+`serverSettings()` 默认允许 1 MiB 包体，生成的 `package_max_length` 会额外计入 4 字节包头。Swoole 可能调高过小的配置值。需要严格限制包体时，请在 `unpack()` 中传入同一上限。
+
+以下 Parser 对 TCP 请求解包，对 TCP 响应加上长度头。WebSocket 和 UDP 直接收发 JSON。由于 `WebSocket` 继承自 `Tcp`，收发两端都要排除 WebSocket。
 
 ```php
+use EasySwoole\Socket\AbstractInterface\ParserInterface;
 use EasySwoole\Socket\Bean\Caller;
+use EasySwoole\Socket\Bean\Response;
 use EasySwoole\Socket\Client\Tcp;
 use EasySwoole\Socket\Client\Udp;
 use EasySwoole\Socket\Client\WebSocket;
 use EasySwoole\Socket\Tools\Protocol;
 
-public function decode(string $raw, Tcp|Udp $client): ?Caller
+final class PacketParser implements ParserInterface
 {
-    if ($client instanceof Tcp && !$client instanceof WebSocket) {
-        $raw = Protocol::unpack($raw);
+    public const MAX_BODY_LENGTH = 4 * 1024 * 1024;
+
+    public function decode(string $raw, Tcp|Udp $client): ?Caller
+    {
+        if ($client instanceof Tcp && !$client instanceof WebSocket) {
+            $raw = Protocol::unpack($raw, self::MAX_BODY_LENGTH);
+        }
+
+        $payload = json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
+        return new Caller(EchoController::class, $payload['action'] ?? null, $payload['args'] ?? []);
     }
 
-    $payload = json_decode($raw, true, flags: JSON_THROW_ON_ERROR);
-    // 根据业务协议创建 Caller。
-}
-```
+    public function encode(Response $response, Tcp|Udp $client): ?string
+    {
+        $body = json_encode(['message' => $response->getMessage()], JSON_THROW_ON_ERROR);
+        if ($client instanceof Tcp && !$client instanceof WebSocket) {
+            return Protocol::pack($body);
+        }
 
-服务端响应也必须使用相同的长度协议。对应 Parser 的 `encode()` 可以这样实现：
-
-```php
-public function encode(Response $response, Tcp|Udp $client): ?string
-{
-    $body = json_encode(
-        ['message' => $response->getMessage()],
-        JSON_THROW_ON_ERROR
-    );
-
-    return Protocol::pack($body);
+        return $body;
+    }
 }
 ```
 
@@ -448,6 +434,8 @@ $server->start();
 
 ## WebSocket 服务
 
+开启 `open_websocket_close_frame` 后，`dispatchWebSocket()` 会直接跳过客户端发来的 `CLOSE` 帧，关闭握手由 Swoole 完成。若需记录关闭码和原因，可在 `message` 回调中读取原始 `CloseFrame`。Swoole 传入的 `PING` 和 `PONG` 仍会进入 Parser。
+
 ```php
 <?php
 
@@ -488,7 +476,9 @@ $packet = Protocol::pack('payload');
 $payload = Protocol::unpack($packet);
 ```
 
-默认最大包体为 1 MiB。`socketReader()` 可以为单次读取指定上限：
+`Protocol::unpack($packet)` 校验包头和实际包体长度是否一致。第二个参数 `maxPackageLength` 默认为 `null`，省略时不会限制包体大小。指定正整数上限后，超限会在截取包体前抛出 `LengthException`。
+
+`socketReader()` 的包体上限默认为 1 MiB，可以为单次读取指定上限。
 
 ```php
 $payload = Protocol::socketReader(
@@ -502,7 +492,7 @@ $payload = Protocol::socketReader(
 
 `socketReader()` 的包头和包体共用一个超时时间，传入 `-1` 表示无限等待。空闲超时返回 `null` 并保留连接。未收到任何包头字节就遇到对端关闭时，返回 `null` 并关闭本地连接。读完包头后，若总时限已耗尽，关闭连接并设置 `SWOOLE_ERROR_CO_TIMEDOUT`。底层读操作超时保留原始 Socket 错误码。
 
-包头声明长度为零时返回空字符串。对端在包头或包体未收全时断开，`socketReader()` 会关闭连接并抛出 `UnexpectedValueException`，包括非零长度的包头后未收到任何包体的情况。`Client::recv()` 将不完整帧转换为 `null`，无底层错误码时设置 `SWOOLE_ERROR_PACKAGE_MALFORMED_DATA`。包体长度超限时，`socketReader()` 关闭连接并抛出 `LengthException`。
+包头声明长度为零时返回空字符串。对端在包头或包体未收全时断开，`socketReader()` 会关闭连接并抛出 `UnexpectedValueException`，包括非零长度的包头后未收到任何包体的情况。`Client::recv()` 将不完整帧转换为 `null`，无底层错误码时设置 `SWOOLE_ERROR_PACKAGE_MALFORMED_DATA`。若收到部分包头或包体后超时，`getErrCode()` 保留底层错误码，`getErrMsg()` 在原错误消息后附加不完整帧的详情。包体长度超限时，`socketReader()` 关闭连接并抛出 `LengthException`。
 
 ## 协程客户端
 
@@ -559,4 +549,4 @@ composer install
 composer test
 ```
 
-测试覆盖 TCP、UDP、WebSocket 请求分发与异常处理，以及本机 TCP 和 Unix Socket 的完整读写、短写、超时断开和包体长度边界。WebSocket 集成测试使用本机临时端口验证分片合并、异常回包和关闭帧。
+测试覆盖 TCP、UDP、WebSocket 请求分发与异常处理，以及本机 TCP 和 Unix Socket 的完整读写、短写、超时断开和包体长度边界。WebSocket 集成测试使用本机临时端口验证分片合并、异常回包和双向发起的关闭握手。
